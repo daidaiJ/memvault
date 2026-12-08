@@ -1,0 +1,18 @@
+[Unit]
+Description=memvault nightly maintenance (expire, archive, optimize, vacuum)
+
+[Service]
+Type=oneshot
+User=memvault
+Group=memvault
+StateDirectory=memvault
+# memvault-maint walks the tenant directory and runs expire/optimize/vacuum
+# through the daemon's HTTP surface, so the timer never opens a database behind
+# the running process.
+ExecStart=/usr/local/bin/memvault-maint.sh
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

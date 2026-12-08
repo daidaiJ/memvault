@@ -1,0 +1,6 @@
+/memvault
+/memvault.exe
+/data/
+*.db
+*.db-wal
+*.db-shm

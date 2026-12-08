@@ -1,0 +1,11 @@
+[Unit]
+Description=Run memvault maintenance nightly
+
+[Timer]
+OnCalendar=*-*-* 03:20:00
+# Catch up after a reboot or a missed window; the job is idempotent.
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

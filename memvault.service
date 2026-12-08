@@ -1,0 +1,35 @@
+[Unit]
+Description=memvault — per-tenant long-term memory for agents
+Documentation=https://github.com/daidaiJ/memvault
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=memvault
+Group=memvault
+ExecStart=/usr/local/bin/memvault -addr 127.0.0.1:8342 -dir /var/lib/memvault
+Restart=on-failure
+RestartSec=3s
+# The process holds one writer plus a small read pool per active tenant; the
+# resident set stays in the 15-40 MB range.
+MemoryMax=192M
+MemoryHigh=128M
+TasksMax=64
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+StateDirectory=memvault
+ReadWritePaths=/var/lib/memvault
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target
