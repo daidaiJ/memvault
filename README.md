@@ -17,6 +17,8 @@
 - **懒初始化 + 空闲回收**：首次请求才建分片，30 分钟无访问关闭连接，内存只跟活跃用户数有关。
 - **中文可检索**：写入时生成汉字二元组索引，两字、三字、四字词都能命中，不需要分词词典或 ICU。
 - **标签优先**：标签是调用方自己选的助记词，检索时标签命中的权重高于正文命中，返回里的 `via` 说明命中来源。
+- **标签可回顾**：`initialize` 附带该租户当前有效记忆的常用标签与条数，新会话开口就能看见之前的分类习惯；
+  `mem_recall` 传 `scope=tags` 取完整清单，按 `tags` 过滤时返回里的 `tag_counts` 给出每个标签的当前条数。
 - **时间线**：`created_at` / `occurred_at` / `valid_from`-`valid_to` / `last_used_at` 四条轴，
   支持时间窗检索、按天/周分桶的 delta 汇总。
 - **分类与分层**：`pref` / `fact` / `event` / `task` / `proc` 五类；`core` / `long` / `short` / `ephemeral` 四层，各带保留策略。
@@ -64,6 +66,7 @@ curl -s "localhost:8342/v1/search?q=端口&limit=3" -H "Authorization: Bearer <k
 
 `tag` 是前置过滤：只在带这些标签的条目里检索，多个 `tag` 取交集，按整词匹配（`归档策略` 不会命中 `归档`）。
 检索命中本身也分档，标签覆盖查询词的结果排在正文命中的结果之前。
+响应里的 `tag_counts` 列出每个请求标签当前的有效条数，不受 `q`、分页与其他过滤影响。
 
 ## MCP 工具面
 
@@ -72,7 +75,7 @@ curl -s "localhost:8342/v1/search?q=端口&limit=3" -H "Authorization: Bearer <k
 | 工具 | 覆盖的能力 |
 |---|---|
 | `mem_save` | 写入、去重、同 slot 取代、`supersedes` 合并多条 |
-| `mem_recall` | 关键词检索、`ids` 取全文、`since`/`until` 时间线、`bucket` 的 delta 汇总、`scope=profile` 常驻画像；`tags` 前置过滤，`offset`/`limit` 分页 |
+| `mem_recall` | 关键词检索、`ids` 取全文、`since`/`until` 时间线、`bucket` 的 delta 汇总、`scope=profile` 常驻画像、`scope=tags` 历史标签清单；`tags` 前置过滤并返回 `tag_counts`，`offset`/`limit` 分页 |
 | `mem_forget` | 软删除，`hard=true` 物理删除 |
 
 统计、归档、索引合并、导出走 `/v1/stats`、`/v1/maint`、`/v1/export`。这些是运维动作，
@@ -80,6 +83,7 @@ curl -s "localhost:8342/v1/search?q=端口&limit=3" -H "Authorization: Bearer <k
 就多一份误用与提权的风险，也白白占着每次请求都要付的 schema token。
 
 一页默认 6 条、上限 20 条，整页另有约 3.5 KB 的硬预算；超出会少给几条并标 `truncated`。
+`scope=tags` 默认 20 个标签、上限 100，`total` 是去重后的标签总数。
 返回里的 `total` / `has_more` 告诉调用方还有多少，`hint` 在翻页时提示改用标签或缩小时间窗——
 翻页是这类工具最常见的上下文浪费方式。
 

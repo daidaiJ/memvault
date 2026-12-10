@@ -81,6 +81,7 @@ check "active row is the new one" "$(echo "$out" | j 'd["hits"][0]["id"]')" "$NE
 out=$(get k1 "/v1/search?q=%E6%9C%8D%E5%8A%A1&status=superseded")
 check "old row kept as superseded" "$(echo "$out" | j 'd["hits"][0]["status"]')" "superseded"
 check "old row records valid_to" "$(echo "$out" | j 'd["hits"][0]["valid_to"] > 0')" "True"
+check "tag counts ignore superseded rows" "$(get k1 "/v1/search?tag=%E7%AB%AF%E5%8F%A3" | j 'd["tag_counts"][0]["count"]')" "0"
 
 echo "== retrieval"
 out=$(post k1 /v1/memory <<'EOF'
@@ -93,6 +94,7 @@ check "2-char CJK finds the row" "$(get k1 "/v1/search?q=%E5%BD%92%E6%A1%A3" | j
 check "latin hit" "$(get k1 "/v1/search?q=sqlite" | j 'len(d["hits"])')" "1"
 check "mixed CJK+latin hit" "$(get k1 "/v1/search?q=sqlite%20%E5%BD%92%E6%A1%A3" | j 'len(d["hits"])')" "1"
 check "tag filter hit" "$(get k1 "/v1/search?tag=%E5%AF%B9%E8%B1%A1%E5%AD%98%E5%82%A8" | j 'len(d["hits"])')" "1"
+check "tag search reports the tag population" "$(get k1 "/v1/search?tag=%E5%AF%B9%E8%B1%A1%E5%AD%98%E5%82%A8" | j 'd["tag_counts"][0]["count"]')" "1"
 check "unrelated query is empty" "$(get k1 "/v1/search?q=zzzznomatch" | j 'len(d["hits"])')" "0"
 
 echo "== tag weighting"
@@ -118,6 +120,8 @@ check "tag filter rejects a tag fragment" \
   "$(get k1 "/v1/search?tag=%E5%BD%92%E6%A1%A3%E7%AD%96" | j 'len(d["hits"])')" "0"
 check "two tags intersect" \
   "$(get k1 "/v1/search?tag=%E5%BD%92%E6%A1%A3%E7%AD%96%E7%95%A5&tag=%E5%86%B7%E5%B1%82" | j 'len(d["hits"])')" "1"
+check "intersection reports each tag count" \
+  "$(get k1 "/v1/search?tag=%E5%BD%92%E6%A1%A3%E7%AD%96%E7%95%A5&tag=%E5%86%B7%E5%B1%82" | j '",".join(str(t["count"]) for t in d["tag_counts"])')" "1,1"
 check "intersection can be empty" \
   "$(get k1 "/v1/search?tag=%E5%BD%92%E6%A1%A3%E7%AD%96%E7%95%A5&tag=%E5%88%86%E9%A1%B5" | j 'len(d["hits"])')" "0"
 check "tag filter carries via=tag" \
@@ -216,6 +220,7 @@ PY
 echo "== mcp surface"
 init=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' "$BASE/mcp")
 check "initialize reports server name" "$(echo "$init" | j 'd["result"]["serverInfo"]["name"]')" "memvault"
+check "initialize surfaces past tags" "$(echo "$init" | j '"标签回顾" in d["result"]["instructions"] and "分页×12" in d["result"]["instructions"]')" "True"
 tools=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "$BASE/mcp")
 check "tool count is three" "$(echo "$tools" | j 'len(d["result"]["tools"])')" "3"
 check "tool names" "$(echo "$tools" | j '",".join(sorted(t["name"] for t in d["result"]["tools"]))')" \
@@ -228,14 +233,36 @@ call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":
 check "mem_recall returns content" "$(echo "$call" | j '"content" in d["result"]')" "True"
 call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"profile"}}}' "$BASE/mcp")
 check "profile scope works" "$(echo "$call" | j '"pref" in d["result"]["content"][0]["text"]')" "True"
+call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"tags"}}}' "$BASE/mcp")
+txt=$(echo "$call" | j 'd["result"]["content"][0]["text"]')
+check "tag scope lists the vocabulary" "$(echo "$txt" | j 'len(d["tags"])')" "12"
+check "tag scope counts rows" "$(echo "$txt" | j '[t["count"] for t in d["tags"] if t["tag"]=="分页"][0]')" "12"
+check "tag scope drops superseded-only tags" "$(echo "$txt" | j '"端口" in [t["tag"] for t in d["tags"]]')" "False"
+check "tag scope keeps total" "$(echo "$txt" | j 'd["total"]')" "12"
+call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"tags","limit":2}}}' "$BASE/mcp")
+txt=$(echo "$call" | j 'd["result"]["content"][0]["text"]')
+check "tag scope honours limit" "$(echo "$txt" | j 'len(d["tags"])')" "2"
+# JSON \u escapes keep the request ASCII on shells whose code page is not UTF-8.
+call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mem_recall","arguments":{"tags":["\u5206\u9875"]}}}' "$BASE/mcp")
+txt=$(echo "$call" | j 'd["result"]["content"][0]["text"]')
+check "tag-filtered recall reports counts" "$(echo "$txt" | j 'd["tag_counts"][0]["count"]')" "12"
+initb=$(curl -sS -H "Authorization: Bearer k2" -X POST -d '{"jsonrpc":"2.0","id":8,"method":"initialize","params":{}}' "$BASE/mcp")
+check "initialize tags are per tenant" "$(echo "$initb" | j '"私有×1" in d["result"]["instructions"] and "分页" not in d["result"]["instructions"]')" "True"
+call=$(curl -sS -H "Authorization: Bearer k2" -X POST -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"tags"}}}' "$BASE/mcp")
+txt=$(echo "$call" | j 'd["result"]["content"][0]["text"]')
+check "tag scope is isolated" "$(echo "$txt" | j 'sorted(t["tag"] for t in d["tags"])')" "['私有']"
 check "stats stay on HTTP" "$(get k1 "/v1/stats" | j 'd["active"] > 0')" "True"
 call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mem_admin","arguments":{"action":"stats"}}}' "$BASE/mcp")
 check "removed ops tool is rejected" "$(echo "$call" | j '"error" in d')" "True"
 
 echo "== resources"
-rss=$(awk '/VmRSS/ {print $2}' "/proc/$PID/status")
-echo "INFO rss=${rss}kB"
-[ "$rss" -lt 60000 ] && ok "rss under 60 MB" || bad "rss ${rss}kB too high"
+if [ -r "/proc/$PID/status" ]; then
+  rss=$(awk '/VmRSS/ {print $2}' "/proc/$PID/status")
+  echo "INFO rss=${rss}kB"
+  [ "$rss" -lt 60000 ] && ok "rss under 60 MB" || bad "rss ${rss}kB too high"
+else
+  echo "INFO rss check skipped (no /proc)"
+fi
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL GREEN"; else echo "$FAILS FAILURES"; fi

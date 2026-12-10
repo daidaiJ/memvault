@@ -818,6 +818,22 @@ const mcpInstructions = `memvault 是跨会话长期记忆。它只存精炼结�
 
 回答用户时不要提到记忆工具、id、score 这些内部细节，直接用记忆里的内容。`
 
+// tagDigestInstructions appends this tenant's tag vocabulary to initialize, so
+// a first connection can surface the categories earlier sessions used before
+// the model has issued a single recall.
+func tagDigestInstructions(d TagSummary) string {
+	if len(d.Tags) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(d.Tags))
+	for _, t := range d.Tags {
+		parts = append(parts, fmt.Sprintf("%s×%d", t.Tag, t.Count))
+	}
+	return "\n\n标签回顾：该用户之前的会话留下过这些标签（按当前有效记忆的条数）：" +
+		strings.Join(parts, "、") +
+		"。首次回复时可以顺带提一句，方便用户确认分类习惯；需要按标签回忆时，调用 mem_recall 并传 scope=\"tags\"。"
+}
+
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	st, _, err := s.tenant(r)
 	if err != nil {
@@ -845,11 +861,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Method {
 	case "initialize":
+		instructions := mcpInstructions
+		if digest, err := st.TagDigest(12); err == nil {
+			instructions += tagDigestInstructions(digest)
+		}
 		reply(map[string]any{
 			"protocolVersion": "2024-11-05",
-			"serverInfo":      map[string]any{"name": "memvault", "version": "0.1.0"},
+			"serverInfo":      map[string]any{"name": "memvault", "version": "0.1.1"},
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"instructions":    mcpInstructions,
+			"instructions":    instructions,
 		})
 	case "tools/list":
 		reply(map[string]any{"tools": toolDefs()})
@@ -886,11 +906,12 @@ func toolDefs() []map[string]any {
 				"supersedes":  map[string]any{"type": "array", "items": str, "description": "被本条取代的旧记忆 id"},
 			}, "required": []string{"body"}}},
 		{"name": "mem_recall",
-			"description": "读取记忆，三种用法合一：给 q 做关键词检索（2-4 个词，中英文均可，中文两字也能命中）；给 ids 取全文；给 since+until 按时间看条目。tags 是前置过滤，写了就只在带这些标签的条目里找；标签命中排在正文命中之前。默认返回紧凑记录（id、类型、标题、标签、140 字摘要、分数、via 命中来源），需要全文时用 ids 再取一次，一次取 1-3 条。会话开始时用 scope=profile 取常驻画像（偏好、关键事实、待办，约 300-500 token），一次即可。",
+			"description": "读取记忆，三种用法合一：给 q 做关键词检索（2-4 个词，中英文均可，中文两字也能命中）；给 ids 取全文；给 since+until 按时间看条目。tags 是前置过滤，写了就只在带这些标签的条目里找；标签命中排在正文命中之前。默认返回紧凑记录（id、类型、标题、标签、140 字摘要、分数、via 命中来源），需要全文时用 ids 再取一次，一次取 1-3 条。会话开始时用 scope=profile 取常驻画像（偏好、关键事实、待办，约 300-500 token），一次即可；不确定该搜什么时用 scope=tags 看该用户之前用过的标签及条数。按 tags 过滤时，返回里的 tag_counts 给出每个标签当前的有效条数，不受其他过滤与分页影响。",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
-				"q":     str,
-				"ids":   map[string]any{"type": "array", "items": str, "description": "取全文的记忆 id"},
-				"scope": map[string]any{"type": "string", "enum": []string{"profile"}, "description": "profile = 会话开头的常驻画像"},
+				"q":   str,
+				"ids": map[string]any{"type": "array", "items": str, "description": "取全文的记忆 id"},
+				"scope": map[string]any{"type": "string", "enum": []string{"profile", "tags"},
+					"description": "profile = 会话开头的常驻画像；tags = 该用户之前用过的标签清单（按条数排序，默认 20 个，最多 100）"},
 				"kinds": arrStr,
 				"tags": map[string]any{"type": "array", "items": str,
 					"description": "前置过滤：只在带这些标签的条目里检索，多个标签取交集。拿不准标签时先不写，用 q 搜。"},
@@ -898,7 +919,7 @@ func toolDefs() []map[string]any {
 				"until":  str,
 				"axis":   map[string]any{"type": "string", "enum": []string{"created", "occurred"}, "description": "按记下时间还是按发生时间，默认 created"},
 				"offset": map[string]any{"type": "integer", "description": "翻页偏移；返回里的 total / has_more 告诉你还有多少"},
-				"limit":  map[string]any{"type": "integer", "description": "本页条数，默认 6，上限 20；整页还有约 3.5KB 的硬预算，超了会少给几条并标 truncated"},
+				"limit":  map[string]any{"type": "integer", "description": "本页条数，默认 6，上限 20；scope=tags 时是标签数，默认 20，上限 100；整页还有约 3.5KB 的硬预算，超了会少给几条并标 truncated"},
 				"bucket": map[string]any{"type": "string", "enum": []string{"day", "week", "hour"},
 					"description": "给 since 时可选：返回该时间窗的变化汇总（新增数与治理动作），不给则列条目"},
 			}}},
@@ -952,6 +973,12 @@ func (s *Server) callTool(st *Store, name string, raw json.RawMessage) (string, 
 		switch {
 		case body.Scope == "profile":
 			out, err := st.Profile(0, 0)
+			if err != nil {
+				return "", err
+			}
+			return jsonStr(out)
+		case body.Scope == "tags":
+			out, err := st.TagDigest(body.Limit)
 			if err != nil {
 				return "", err
 			}

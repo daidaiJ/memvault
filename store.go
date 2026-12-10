@@ -270,9 +270,19 @@ type SearchResult struct {
 	Offset    int   `json:"offset"`
 	HasMore   bool  `json:"has_more"`
 	Truncated bool  `json:"truncated,omitempty"`
+	// TagCounts reports each requested tag's current active population. Total
+	// answers "how many rows match every filter"; this answers "how big is the
+	// tag itself", which is what a caller needs before narrowing by it.
+	TagCounts []TagCount `json:"tag_counts,omitempty"`
 	// Hint is shown to the model. Flipping pages is the most common way an
 	// agent burns its context window on this tool, so it is called out here.
 	Hint string `json:"hint,omitempty"`
+}
+
+// TagCount is one requested tag filter and its active row count.
+type TagCount struct {
+	Tag   string `json:"tag"`
+	Count int    `json:"count"`
 }
 
 var errNotFound = errors.New("memory not found")
@@ -724,15 +734,47 @@ func (s *Store) Search(req SearchReq) (SearchResult, error) {
 		}
 		s.touch(ids)
 	}
+	counts, err := s.tagCounts(req.Tags)
+	if err != nil {
+		return SearchResult{}, err
+	}
 	res := SearchResult{
 		Hits:      hits,
 		Total:     total,
 		Offset:    req.Offset,
 		HasMore:   req.Offset+len(hits) < total,
 		Truncated: truncated,
+		TagCounts: counts,
 	}
 	res.Hint = pageHint(res)
 	return res, nil
+}
+
+// tagCounts returns the active population of each requested tag. It ignores
+// the query and the other filters on purpose: the caller is deciding whether
+// a tag is worth narrowing by, so the number must describe the tag itself.
+func (s *Store) tagCounts(tags []string) ([]TagCount, error) {
+	if len(tags) == 0 {
+		return nil, nil
+	}
+	out := make([]TagCount, 0, len(tags))
+	seen := map[string]bool{}
+	for _, t := range tags {
+		tok := tagToken(t)
+		if tok == "" || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		var n int
+		err := s.rdb.QueryRow(`select count(*) from memories
+			where status='active' and (' '||tags||' ' like ? escape '\')`,
+			"% "+likeEscape(tok)+" %").Scan(&n)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, TagCount{Tag: t, Count: n})
+	}
+	return out, nil
 }
 
 // estimateHits approximates the serialised size of a page; memory text is
@@ -1050,6 +1092,101 @@ func (s *Store) Profile(coreLimit, factLimit int) (map[string][]Mem, error) {
 		out[key] = list
 	}
 	return out, nil
+}
+
+// TagStat is one tag in the tenant's vocabulary, with the number of active
+// memories carrying it and the latest time any of them was written or read.
+type TagStat struct {
+	Tag        string `json:"tag"`
+	Count      int    `json:"count"`
+	LastUsedAt int64  `json:"last_used_at,omitempty"`
+}
+
+// TagSummary is the paginated tag digest returned by Scope="tags" and folded
+// into initialize. Total counts distinct tags before the limit is applied.
+type TagSummary struct {
+	Tags  []TagStat `json:"tags"`
+	Total int       `json:"total"`
+}
+
+// TagDigest aggregates tags on active memories. A new session can read the
+// vocabulary earlier sessions used without paging through memories. Counting
+// per row keeps a tag repeated inside one memory from inflating its weight.
+func (s *Store) TagDigest(limit int) (TagSummary, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	rows, err := s.rdb.Query(`select tags, last_used_at, updated_at, created_at
+		from memories where status='active' and tags <> ''`)
+	if err != nil {
+		return TagSummary{}, err
+	}
+	defer rows.Close()
+
+	type tagAgg struct {
+		count  int
+		latest int64
+	}
+	seen := map[string]*tagAgg{}
+	for rows.Next() {
+		var raw string
+		var lastUsed, updated, created int64
+		if err := rows.Scan(&raw, &lastUsed, &updated, &created); err != nil {
+			return TagSummary{}, err
+		}
+		latest := lastUsed
+		if updated > latest {
+			latest = updated
+		}
+		if created > latest {
+			latest = created
+		}
+		rowTags := map[string]bool{}
+		for _, tag := range strings.Fields(raw) {
+			if rowTags[tag] {
+				continue
+			}
+			rowTags[tag] = true
+			a := seen[tag]
+			if a == nil {
+				a = &tagAgg{}
+				seen[tag] = a
+			}
+			a.count++
+			if latest > a.latest {
+				a.latest = latest
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return TagSummary{}, err
+	}
+
+	out := make([]TagStat, 0, len(seen))
+	for tag, a := range seen {
+		out = append(out, TagStat{
+			Tag:        strings.ReplaceAll(tag, "_", " "),
+			Count:      a.count,
+			LastUsedAt: a.latest,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		if out[i].LastUsedAt != out[j].LastUsedAt {
+			return out[i].LastUsedAt > out[j].LastUsedAt
+		}
+		return out[i].Tag < out[j].Tag
+	})
+	total := len(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return TagSummary{Tags: out, Total: total}, nil
 }
 
 func (s *Store) Archive(ids []int64, reason string) (int, error) {
