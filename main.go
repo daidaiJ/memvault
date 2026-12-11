@@ -883,7 +883,7 @@ func (s *Server) newMCPUniverse(st *Store) *mcp.Server {
 	if digest, err := st.TagDigest(12); err == nil {
 		instructions += tagDigestInstructions(digest)
 	}
-	ms := mcp.NewServer(&mcp.Implementation{Name: "memvault", Version: "0.1.1"}, &mcp.ServerOptions{
+	ms := mcp.NewServer(&mcp.Implementation{Name: "memvault", Version: "0.1.2"}, &mcp.ServerOptions{
 		Instructions: instructions,
 	})
 	for _, def := range toolDefs() {

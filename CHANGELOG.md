@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.2 — 2026-12-11
+
+- `/mcp` 改用官方 Go MCP SDK 的 Streamable HTTP 传输（stateless + JSON 响应），请求先绑定租户再交给 SDK；`GET /mcp` 从未处理的 400 `bad json` 变为 405，不再打断 agentgateway 的聚合 SSE 流。
+- SDK 要求 POST 带 `Content-Type: application/json`，缺省或表单编码返回 415；`smoke.sh` 的 MCP 请求已统一补上该头。
+- 原有三个工具、租户隔离、标签回顾与 HTTP 运维面保持不变。
+
 ## v0.1.1 — 2026-12-10
 
 - `initialize` 的 instructions 附带该租户当前有效记忆的常用标签与条数（最多 12 个），新会话首次连接即可看到之前的标签习惯。
