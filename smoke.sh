@@ -22,6 +22,7 @@ check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want $3, got $2)"; fi 
 j() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 post() { curl -sS -H "Authorization: Bearer $1" --data-binary @- "$BASE$2"; }
 get()  { curl -sS -H "Authorization: Bearer $1" "$BASE$2"; }
+mcp()  { curl -sS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -X POST -d "$2" "$BASE/mcp"; }
 code_of() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
 
 rm -rf "$DIR"
@@ -35,7 +36,7 @@ sleep 1
 echo "== auth"
 check "no key is 401" "$(code_of "$BASE/v1/search?q=x")" "401"
 check "bad key is 401" "$(code_of -H 'Authorization: Bearer nope' "$BASE/v1/search?q=x")" "401"
-check "mcp without key is 401" "$(code_of -X POST -d '{}' "$BASE/mcp")" "401"
+check "mcp without key is 401" "$(code_of -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/mcp")" "401"
 
 echo "== lazy shards"
 [ ! -e "$DIR/tenants/bob.db" ] && ok "bob shard absent before use" || bad "bob shard created eagerly"
@@ -218,10 +219,10 @@ print("PASS export is zstd" if raw[:4] == b"\x28\xb5\x2f\xfd" else "FAIL export 
 PY
 
 echo "== mcp surface"
-init=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' "$BASE/mcp")
+init=$(mcp k1 '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
 check "initialize reports server name" "$(echo "$init" | j 'd["result"]["serverInfo"]["name"]')" "memvault"
 check "initialize surfaces past tags" "$(echo "$init" | j '"标签回顾" in d["result"]["instructions"] and "分页×12" in d["result"]["instructions"]')" "True"
-tools=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "$BASE/mcp")
+tools=$(mcp k1 '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
 check "tool count is three" "$(echo "$tools" | j 'len(d["result"]["tools"])')" "3"
 check "tool names" "$(echo "$tools" | j '",".join(sorted(t["name"] for t in d["result"]["tools"]))')" \
   "mem_forget,mem_recall,mem_save"
@@ -229,30 +230,30 @@ check "no ops tool on the agent surface" "$(echo "$tools" | j '"mem_admin" not i
 check "save schema states the caps" "$(echo "$tools" | j '"800" in [t for t in d["result"]["tools"] if t["name"]=="mem_save"][0]["description"]')" "True"
 check "recall schema documents paging" "$(echo "$tools" | j '"offset" in [t for t in d["result"]["tools"] if t["name"]=="mem_recall"][0]["inputSchema"]["properties"]')" "True"
 
-call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mem_recall","arguments":{"q":"服务"}}}' "$BASE/mcp")
+call=$(mcp k1 '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mem_recall","arguments":{"q":"服务"}}}')
 check "mem_recall returns content" "$(echo "$call" | j '"content" in d["result"]')" "True"
-call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"profile"}}}' "$BASE/mcp")
+call=$(mcp k1 '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"profile"}}}')
 check "profile scope works" "$(echo "$call" | j '"pref" in d["result"]["content"][0]["text"]')" "True"
-call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"tags"}}}' "$BASE/mcp")
+call=$(mcp k1 '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"tags"}}}')
 txt=$(echo "$call" | j 'd["result"]["content"][0]["text"]')
 check "tag scope lists the vocabulary" "$(echo "$txt" | j 'len(d["tags"])')" "12"
 check "tag scope counts rows" "$(echo "$txt" | j '[t["count"] for t in d["tags"] if t["tag"]=="分页"][0]')" "12"
 check "tag scope drops superseded-only tags" "$(echo "$txt" | j '"端口" in [t["tag"] for t in d["tags"]]')" "False"
 check "tag scope keeps total" "$(echo "$txt" | j 'd["total"]')" "12"
-call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"tags","limit":2}}}' "$BASE/mcp")
+call=$(mcp k1 '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"tags","limit":2}}}')
 txt=$(echo "$call" | j 'd["result"]["content"][0]["text"]')
 check "tag scope honours limit" "$(echo "$txt" | j 'len(d["tags"])')" "2"
 # JSON \u escapes keep the request ASCII on shells whose code page is not UTF-8.
-call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mem_recall","arguments":{"tags":["\u5206\u9875"]}}}' "$BASE/mcp")
+call=$(mcp k1 '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mem_recall","arguments":{"tags":["\u5206\u9875"]}}}')
 txt=$(echo "$call" | j 'd["result"]["content"][0]["text"]')
 check "tag-filtered recall reports counts" "$(echo "$txt" | j 'd["tag_counts"][0]["count"]')" "12"
-initb=$(curl -sS -H "Authorization: Bearer k2" -X POST -d '{"jsonrpc":"2.0","id":8,"method":"initialize","params":{}}' "$BASE/mcp")
+initb=$(mcp k2 '{"jsonrpc":"2.0","id":8,"method":"initialize","params":{}}')
 check "initialize tags are per tenant" "$(echo "$initb" | j '"私有×1" in d["result"]["instructions"] and "分页" not in d["result"]["instructions"]')" "True"
-call=$(curl -sS -H "Authorization: Bearer k2" -X POST -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"tags"}}}' "$BASE/mcp")
+call=$(mcp k2 '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mem_recall","arguments":{"scope":"tags"}}}')
 txt=$(echo "$call" | j 'd["result"]["content"][0]["text"]')
 check "tag scope is isolated" "$(echo "$txt" | j 'sorted(t["tag"] for t in d["tags"])')" "['私有']"
 check "stats stay on HTTP" "$(get k1 "/v1/stats" | j 'd["active"] > 0')" "True"
-call=$(curl -sS -H "Authorization: Bearer k1" -X POST -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mem_admin","arguments":{"action":"stats"}}}' "$BASE/mcp")
+call=$(mcp k1 '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mem_admin","arguments":{"action":"stats"}}}')
 check "removed ops tool is rejected" "$(echo "$call" | j '"error" in d')" "True"
 
 echo "== resources"
