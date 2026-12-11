@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -20,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type Tenant struct {
@@ -360,7 +363,7 @@ func main() {
 	mux.HandleFunc("/v1/export", srv.handleExport)
 	mux.HandleFunc("/v1/merge", srv.handleMerge)
 	mux.HandleFunc("/v1/archive", srv.handleArchive)
-	mux.HandleFunc("/mcp", srv.handleMCP)
+	mux.Handle("/mcp", srv.handleMCP())
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -834,57 +837,74 @@ func tagDigestInstructions(d TagSummary) string {
 		"。首次回复时可以顺带提一句，方便用户确认分类习惯；需要按标签回忆时，调用 mem_recall 并传 scope=\"tags\"。"
 }
 
-func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
-	st, _, err := s.tenant(r)
-	if err != nil {
-		writeErr(w, 401, err.Error())
-		return
-	}
-	var req struct {
-		ID     json.RawMessage `json:"id"`
-		Method string          `json:"method"`
-		Params struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-		} `json:"params"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json")
-		return
-	}
-	reply := func(result any) {
-		writeJSON(w, 200, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
-	}
-	fail := func(msg string) {
-		writeJSON(w, 200, map[string]any{"jsonrpc": "2.0", "id": req.ID,
-			"error": map[string]any{"code": -32602, "message": msg}})
-	}
-	switch req.Method {
-	case "initialize":
-		instructions := mcpInstructions
-		if digest, err := st.TagDigest(12); err == nil {
-			instructions += tagDigestInstructions(digest)
+type mcpTenantKey struct{}
+
+type mcpTenantBinding struct {
+	store  *Store
+	tenant Tenant
+}
+
+// handleMCP serves the Streamable HTTP transport through the official MCP SDK.
+// The SDK owns GET/SSE, protocol validation and response framing; tenant
+// resolution runs before it so every request is bound to one store. Stateless
+// + JSON keeps direct HTTP clients and the gateway's fan-out simple: memvault
+// has no server-initiated messages, so there is no session stream to keep open.
+func (s *Server) handleMCP() http.Handler {
+	sdk := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		b, ok := r.Context().Value(mcpTenantKey{}).(mcpTenantBinding)
+		if !ok {
+			return nil
 		}
-		reply(map[string]any{
-			"protocolVersion": "2024-11-05",
-			"serverInfo":      map[string]any{"name": "memvault", "version": "0.1.1"},
-			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"instructions":    instructions,
-		})
-	case "tools/list":
-		reply(map[string]any{"tools": toolDefs()})
-	case "tools/call":
-		out, err := s.callTool(st, req.Params.Name, req.Params.Arguments)
+		return s.newMCPUniverse(b.store)
+	}, &mcp.StreamableHTTPOptions{
+		Stateless:           true,
+		JSONResponse:        true,
+		MaxRequestBodyBytes: 2 << 20,
+	})
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st, t, err := s.tenant(r)
 		if err != nil {
-			fail(err.Error())
+			writeErr(w, 401, err.Error())
 			return
 		}
-		reply(map[string]any{"content": []map[string]any{{"type": "text", "text": out}}})
-	case "notifications/initialized":
-		w.WriteHeader(202)
-	default:
-		fail("unsupported method " + req.Method)
+		// The SDK may keep a GET stream open; the server-wide 60s write
+		// deadline is meant for the short JSON endpoints.
+		if rc := http.NewResponseController(w); rc != nil {
+			_ = rc.SetWriteDeadline(time.Time{})
+		}
+		ctx := context.WithValue(r.Context(), mcpTenantKey{}, mcpTenantBinding{store: st, tenant: t})
+		sdk.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) newMCPUniverse(st *Store) *mcp.Server {
+	instructions := mcpInstructions
+	if digest, err := st.TagDigest(12); err == nil {
+		instructions += tagDigestInstructions(digest)
 	}
+	ms := mcp.NewServer(&mcp.Implementation{Name: "memvault", Version: "0.1.1"}, &mcp.ServerOptions{
+		Instructions: instructions,
+	})
+	for _, def := range toolDefs() {
+		name, _ := def["name"].(string)
+		desc, _ := def["description"].(string)
+		ms.AddTool(&mcp.Tool{Name: name, Description: desc, InputSchema: def["inputSchema"]}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			var args json.RawMessage
+			if req.Params != nil {
+				args = req.Params.Arguments
+			}
+			out, err := s.callTool(st, name, args)
+			if err != nil {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+				}, nil
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}}, nil
+		})
+	}
+	return ms
 }
 
 func toolDefs() []map[string]any {
