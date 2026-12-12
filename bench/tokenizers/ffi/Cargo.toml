@@ -1,0 +1,16 @@
+[package]
+name = "mv-jieba-ffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mv_jieba_ffi"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+jieba-rs = "0.12"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,97 @@
+{
+  "route": "jieba-purego",
+  "variant": "dual",
+  "dataset": "/mnt/d/tmp/mvtok-eval/data",
+  "goos": "linux",
+  "goarch": "amd64",
+  "go_version": "go1.27.1",
+  "cgo_enabled": false,
+  "init_ms": 169.82,
+  "binary_bytes": 11307795,
+  "docs": 20000,
+  "queries": 2000,
+  "tokenize": {
+    "docs": 20000,
+    "repeat": 1,
+    "ms": 8244.55,
+    "docs_per_sec": 2425.85,
+    "mb_per_sec": 5.19,
+    "ns_per_doc": 412227.28,
+    "tokens_per_doc": 983.07,
+    "mallocs_per_doc": 2256.73
+  },
+  "index": {
+    "docs": 20000,
+    "query_mode": "plain",
+    "vocab": {
+      "terms": 1067257,
+      "raw_vocab_bytes": 7891359,
+      "id_vocab_bytes": 5288300,
+      "raw_stream_bytes": 128418816,
+      "encoded_stream_bytes": 47939188
+    },
+    "index_ms": 79261.02,
+    "docs_per_sec": 252.33,
+    "db_bytes": 336498688,
+    "search_p50_ms": 2.8,
+    "search_p95_ms": 6.23,
+    "search_p99_ms": 8.08,
+    "search_rps": 329.9,
+    "quality": {
+      "queries": 2000,
+      "recall10": 0.7968,
+      "mrr10": 0.7001,
+      "ndcg10": 0.707,
+      "top1": 0.6335,
+      "by_shape": {
+        "long": {
+          "queries": 424,
+          "recall10": 0.818,
+          "mrr10": 0.6769,
+          "ndcg10": 0.6991,
+          "top1": 0.5873
+        },
+        "medium": {
+          "queries": 1290,
+          "recall10": 0.7918,
+          "mrr10": 0.7128,
+          "ndcg10": 0.7139,
+          "top1": 0.655
+        },
+        "mixed-long": {
+          "queries": 54,
+          "recall10": 0.7963,
+          "mrr10": 0.6493,
+          "ndcg10": 0.677,
+          "top1": 0.5926
+        },
+        "mixed-medium": {
+          "queries": 87,
+          "recall10": 0.7644,
+          "mrr10": 0.677,
+          "ndcg10": 0.6853,
+          "top1": 0.6207
+        },
+        "mixed-short": {
+          "queries": 6,
+          "recall10": 0.8333,
+          "mrr10": 0.75,
+          "ndcg10": 0.7707,
+          "top1": 0.6667
+        },
+        "short": {
+          "queries": 139,
+          "recall10": 0.7968,
+          "mrr10": 0.6848,
+          "ndcg10": 0.6886,
+          "top1": 0.5971
+        }
+      }
+    }
+  },
+  "memory": {
+    "heap_after_init_mb": 47.34,
+    "heap_after_eval_mb": 0.26,
+    "rss_after_eval_mb": 510.3
+  }
+}

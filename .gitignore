@@ -4,3 +4,11 @@
 *.db
 *.db-wal
 *.db-shm
+.handoff/
+
+bench/tokenizers/ffi/target/
+bench/tokenizers/dist/
+bench/tokenizers/ffi-probe/
+bench/tokenizers/*.exe
+bench/tokenizers/mvtok-*
+bench/tokenizers/datasets/data/
