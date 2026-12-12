@@ -83,6 +83,7 @@ out=$(get k1 "/v1/search?q=%E6%9C%8D%E5%8A%A1&status=superseded")
 check "old row kept as superseded" "$(echo "$out" | j 'd["hits"][0]["status"]')" "superseded"
 check "old row records valid_to" "$(echo "$out" | j 'd["hits"][0]["valid_to"] > 0')" "True"
 check "tag counts ignore superseded rows" "$(get k1 "/v1/search?tag=%E7%AB%AF%E5%8F%A3" | j 'd["tag_counts"][0]["count"]')" "0"
+check "superseded rows keep their tag filter" "$(get k1 "/v1/search?tag=%E6%9C%8D%E5%8A%A1&status=superseded" | j 'len(d["hits"])')" "1"
 
 echo "== retrieval"
 out=$(post k1 /v1/memory <<'EOF'
@@ -129,9 +130,12 @@ check "tag filter carries via=tag" \
   "$(get k1 "/v1/search?tag=%E5%86%B7%E5%B1%82" | j 'd["hits"][0]["via"]')" "tag"
 
 echo "== paging and budget"
+# Distinct occurred_at values keep the rerank stable across pages: every page
+# request touches its hits, and an even score would let that feedback reorder
+# the next page.
 for i in $(seq 1 12); do
   post k1 /v1/memory <<EOF >/dev/null
-{"kind":"event","title":"分页样本 $i","body":"第 $i 条分页测试记录，用于验证总量与偏移","tags":["分页"]}
+{"kind":"event","title":"分页样本 $i","body":"第 $i 条分页测试记录，用于验证总量与偏移","tags":["分页"],"occurred_at":"-$((i*30))d"}
 EOF
 done
 first=$(get k1 "/v1/search?q=%E5%88%86%E9%A1%B5&limit=5")
@@ -139,6 +143,7 @@ check "first page size" "$(echo "$first" | j 'len(d["hits"])')" "5"
 check "total reported" "$(echo "$first" | j 'd["total"]')" "12"
 check "has_more on first page" "$(echo "$first" | j 'd["has_more"]')" "True"
 check "page carries a hint" "$(echo "$first" | j 'len(d["hint"]) > 0')" "True"
+check "page reports its budget" "$(echo "$first" | j 'd["budget_limit"]')" "3500"
 second=$(get k1 "/v1/search?q=%E5%88%86%E9%A1%B5&limit=5&offset=5")
 check "second page size" "$(echo "$second" | j 'len(d["hits"])')" "5"
 check "pages do not overlap" \
@@ -229,6 +234,9 @@ check "tool names" "$(echo "$tools" | j '",".join(sorted(t["name"] for t in d["r
 check "no ops tool on the agent surface" "$(echo "$tools" | j '"mem_admin" not in [t["name"] for t in d["result"]["tools"]]')" "True"
 check "save schema states the caps" "$(echo "$tools" | j '"800" in [t for t in d["result"]["tools"] if t["name"]=="mem_save"][0]["description"]')" "True"
 check "recall schema documents paging" "$(echo "$tools" | j '"offset" in [t for t in d["result"]["tools"] if t["name"]=="mem_recall"][0]["inputSchema"]["properties"]')" "True"
+check "recall is marked read-only" "$(echo "$tools" | j '[t for t in d["result"]["tools"] if t["name"]=="mem_recall"][0]["annotations"]["readOnlyHint"]')" "True"
+check "forget is marked destructive" "$(echo "$tools" | j '[t for t in d["result"]["tools"] if t["name"]=="mem_forget"][0]["annotations"]["destructiveHint"]')" "True"
+check "save is marked idempotent" "$(echo "$tools" | j '[t for t in d["result"]["tools"] if t["name"]=="mem_save"][0]["annotations"]["idempotentHint"]')" "True"
 
 call=$(mcp k1 '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mem_recall","arguments":{"q":"服务"}}}')
 check "mem_recall returns content" "$(echo "$call" | j '"content" in d["result"]')" "True"
@@ -253,6 +261,13 @@ call=$(mcp k2 '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"m
 txt=$(echo "$call" | j 'd["result"]["content"][0]["text"]')
 check "tag scope is isolated" "$(echo "$txt" | j 'sorted(t["tag"] for t in d["tags"])')" "['私有']"
 check "stats stay on HTTP" "$(get k1 "/v1/stats" | j 'd["active"] > 0')" "True"
+m=$(get k1 "/v1/metrics")
+echo "$m" | grep -q "memvault_operation_total" && ok "metrics expose operation counts" || bad "metrics missing operation counts"
+echo "$m" | grep -q "memvault_http_requests_total" && ok "metrics expose HTTP counts" || bad "metrics missing HTTP counts"
+check "metrics have no duplicate HELP" "$(echo "$m" | grep '^# HELP ' | awk '{print $3}' | sort | uniq -d | wc -l)" "0"
+out=$(get k1 "/v1/maint?op=tags")
+check "tag relation rebuilds" "$(echo "$out" | j 'd["rebuilt"]')" "True"
+check "tag rebuild reports rows" "$(echo "$out" | j 'd["tag_rows"] > 0')" "True"
 call=$(mcp k1 '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mem_admin","arguments":{"action":"stats"}}}')
 check "removed ops tool is rejected" "$(echo "$call" | j '"error" in d')" "True"
 

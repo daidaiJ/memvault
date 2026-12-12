@@ -23,7 +23,9 @@
   支持时间窗检索、按天/周分桶的 delta 汇总。
 - **分类与分层**：`pref` / `fact` / `event` / `task` / `proc` 五类；`core` / `long` / `short` / `ephemeral` 四层，各带保留策略。
 - **治理**：正文去重、同 slot 自动取代、合并、TTL 归档到 zstd 压缩冷层、`vacuum into` 回收空间、全程审计。
-- **对 agent 友好**：MCP 只暴露三个记忆工具，`initialize` 返回使用说明，工具描述直接写明长度上限与标签用法，裸连也能用对。
+- **可观测**：操作、检索相位、缓存命中、HTTP 与连接池都有 Prometheus 指标；`/v1/metrics` 只监听回环，不把查询词或标签做成高基数标签。
+- **对 agent 友好**：MCP 只暴露三个记忆工具，`initialize` 返回使用说明，工具描述直接写明长度上限与标签用法，裸连也能用对；
+  工具带 MCP annotations（recall 只读、forget 可破坏、save 幂等），客户端不必解析描述就能判断风险。
 
 ## 快速开始
 
@@ -59,7 +61,8 @@ curl -s "localhost:8342/v1/search?q=端口&limit=3" -H "Authorization: Bearer <k
 | POST | `/v1/archive` | 归档到冷层 |
 | GET | `/v1/export` | zstd 压缩的 JSONL 快照 |
 | GET | `/v1/daily` | 本租户最近 2 天计数 |
-| GET | `/v1/maint?op=` | `expire` / `optimize` / `checkpoint` / `vacuum` / `dedupe` |
+| GET | `/v1/maint?op=` | `expire` / `optimize` / `checkpoint` / `vacuum` / `dedupe` / `tags` |
+| GET | `/v1/metrics` | Prometheus 文本指标，仅回环 |
 | POST | `/mcp` | MCP：`initialize`、`tools/list`、`tools/call` |
 
 时间参数接受 unix 秒、`2026-12-01`、RFC3339、`now`、`-7d`、`-2w`、`24h`。
@@ -82,7 +85,8 @@ curl -s "localhost:8342/v1/search?q=端口&limit=3" -H "Authorization: Bearer <k
 由定时器和运维人员触发，不该出现在调用方模型的工具表里：多一个能触发导出的工具，
 就多一份误用与提权的风险，也白白占着每次请求都要付的 schema token。
 
-一页默认 6 条、上限 20 条，整页另有约 3.5 KB 的硬预算；超出会少给几条并标 `truncated`。
+一页默认 6 条、上限 20 条，整页另有约 3.5 KB 的硬预算；超出会少给几条并标 `truncated`，
+返回里的 `budget_used` / `budget_limit` 让调用方看到这一页离上限还有多远。
 `scope=tags` 默认 20 个标签、上限 100，`total` 是去重后的标签总数。
 返回里的 `total` / `has_more` 告诉调用方还有多少，`hint` 在翻页时提示改用标签或缩小时间窗——
 翻页是这类工具最常见的上下文浪费方式。
@@ -93,9 +97,11 @@ curl -s "localhost:8342/v1/search?q=端口&limit=3" -H "Authorization: Bearer <k
 |---|---|
 | `memories` | 活记忆 |
 | `mem_fts` | FTS5 外部内容索引：title、body、tags、grams |
+| `memory_tags` | 标签关系表，按 `(tag, memory_id)` 过滤和计数；取代/软删的行保留标签，查询按状态过滤 |
 | `archived` | 冷层，zstd 压缩的整条 JSON |
 | `events` | 治理审计 |
 | `stats_daily` | 按天计数，保留 2 天 |
+| `meta` | 迁移标记，例如 `tag_index=1` |
 
 `kind` 与默认 `tier`：`pref`→`core`，`fact`→`long`，`event`/`task`→`short`，`proc`→`long`。
 正文上限：`pref` 400、`event` 600、`fact`/`task` 800、`proc` 1200 字符。这条限制是刻意的：
@@ -151,6 +157,10 @@ systemctl daemon-reload
 systemctl enable --now memvault memvault-maint.timer
 ```
 
+从 v0.1.2 升级时，schema 变更和标签关系回填会在首次打开租户时自动完成；也可以停服务后用
+`memvault -dir /var/lib/memvault -migrate` 一次性打开全部租户并重建关系表，再启动。
+仓库里的 `migrate.sh` 把停服务、备份、迁移、启动串成一步。
+
 服务默认只监听回环。对外由前置代理终止 TLS 并原样转发 `Authorization`；鉴权由本服务自己做。
 
 ## 接到已有网关
@@ -179,8 +189,22 @@ targets:
 ## 维护
 
 `memvault-maint.timer` 每天跑一次：过 TTL 的进冷层、FTS 合并、WAL checkpoint、回收空闲页。
+标签关系表损坏或手工改过 `memories.tags` 时，用 `/v1/maint?op=tags` 重建；它是幂等的。
 `incremental_vacuum` 在 FTS5 外部内容表上不回收空间，必须用 `vacuum into`；替换文件后要删掉旧的
 `-wal` / `-shm`，否则新库会挂上旧页。
+
+## 可观测性
+
+`/v1/metrics` 输出 Prometheus 文本格式，覆盖：
+
+- 操作耗时与结局：`memvault_operation_duration_seconds`、`memvault_operation_total`；
+- 检索相位：query / rerank / touch / tag_counts 的 `memvault_phase_duration_seconds`；
+- 缓存：`memvault_digest_duration_seconds`、`memvault_digest_cache_total`（hit/miss/coalesced）；
+- 检索质量代理：`memvault_search_via_total`、`memvault_search_results`、`memvault_search_candidates`、
+  `memvault_search_truncated_total`、`memvault_search_zero_total`；
+- HTTP 与资源：请求耗时、状态类、在途请求、租户打开数、连接池等待、堆/协程/启动时间。
+
+标签值只来自固定枚举和路由模板，查询词、id、租户名和标签值不会进入标签，避免基数失控。
 
 ## 限制
 

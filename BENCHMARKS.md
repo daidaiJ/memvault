@@ -1,11 +1,67 @@
 # Benchmarks
 
-All numbers from one Linux VM: 6 vCPU, 11 GiB, virtual disk, Go 1.27, WAL,
-`synchronous=NORMAL`. The production target is a 2 vCPU / 2 GiB VPS, which lands
-2-3x slower on the write path and roughly the same on reads.
+The driver, cache, index, ranking and storage sections below were measured on
+one Linux VM: 6 vCPU, 11 GiB, virtual disk, Go 1.27, WAL, `synchronous=NORMAL`.
+The production target is a 2 vCPU / 2 GiB VPS, which lands 2-3x slower on the
+write path and roughly the same on reads. The v0.1.3 kernel section uses a
+Windows host because it compares two binaries on the same machine; compare
+within that section.
 
 Reproduce with `memvault -dir /tmp/bench -bench` after building the variant you
 want (see the build tags in the README).
+
+## v0.1.3 kernel changes
+
+Measured on Windows 11, cgo (mattn), Go 1.26.6, same 20k corpus (average ~150
+characters, mixed Chinese/English), WAL, persistent local HTTP connections.
+"Before" is a v0.1.2 binary built from the release tag; both versions served
+the same database copy. The host differs from the Linux VM above, so compare
+within this section.
+
+| Path (p50) | v0.1.2 | v0.1.3 | Change |
+|---|---:|---:|---:|
+| MCP `initialize`, cold | 219.7 ms | 42.0 ms | -81% |
+| MCP `initialize`, warm | 34.6 ms | 1.0 ms | -97% |
+| MCP `tools/list` | 34.4 ms | 1.1 ms | -97% |
+| MCP `mem_recall` `q=网关` | 38.0 ms | 5.2 ms | -86% |
+| MCP `mem_recall` `scope=profile` | 35.2 ms | 1.6 ms | -95% |
+| MCP `mem_recall` `scope=tags` | 66.9 ms | 1.0 ms | -98% |
+| HTTP `/v1/search` | 4.4 ms | 4.3 ms | flat |
+| HTTP `/v1/profile` | 1.5 ms | 0.8 ms | -43% |
+
+The MCP numbers moved because v0.1.2 rebuilt the MCP server and rescanned every
+memory's tags to build `initialize` instructions on **every** request. v0.1.3
+caches the full tag digest by data version, coalesces concurrent misses, and
+only invalidates on structural writes. The first `scope=tags` after a write
+still pays one scan: 63 ms cold on 20k rows, then 0 ms warm.
+
+Kernel microbench, v0.1.3, 100 iterations per shape:
+
+| Shape | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| English term | 4.4 ms | 10.2 ms | 13.9 ms |
+| 2-char CJK | 4.0 ms | 7.2 ms | 10.0 ms |
+| 4-char CJK | 8.1 ms | 9.4 ms | 14.3 ms |
+| mixed CJK + Latin | 6.0 ms | 10.2 ms | 13.9 ms |
+| tag-only listing | 9.7 ms | 13.1 ms | 16.4 ms |
+| `scope=profile` | ~0.0 ms | 1.8 ms | 8.5 ms |
+| tag counts | 4.2 ms | 5.9 ms | 12.2 ms |
+| 8 workers × 100 searches | 10.6 ms | 18.8 ms | 43.2 ms (**695 rps**) |
+| single save | 0.54 ms | 1.55 ms | 439 ms* |
+
+\*The save p99 is a WAL checkpoint stall, not per-row work; p50 is unchanged.
+
+Compared with the v0.1.2 measurements on the same host: tag-only listing fell
+from 21.2 ms to 9.7 ms, tag counts from 12 ms to 4.2 ms, and profile from
+12 ms/kind (24 `Get` round-trips per request) to under 0.1 ms. The tag relation
+and profile index cost 1.4 MB on a 17.6 MB database with 35k tag rows (~8%).
+
+One measurement changed the implementation: a single statement with
+`count(*) over ()` looked attractive, but SQLite 3.46 planned it as a status
+index scan that re-probed the FTS table once per active row. On 20k rows the
+page took 1.7 s instead of 6 ms. Keeping count and page as two statements, with
+`CROSS JOIN` forcing FTS first, restored 4 ms and made p99 predictable. The
+extra round-trip is cheaper than a bad plan.
 
 ## Driver comparison
 

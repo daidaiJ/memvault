@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+const version = "0.1.3"
 
 type Tenant struct {
 	Name   string `json:"name"`
@@ -119,9 +122,13 @@ type Server struct {
 	dir      string
 	markdown bool
 	idle     time.Duration
+	started  time.Time
 	mu       sync.Mutex
 	stores   map[string]*Store
 	counts   map[string]*counters
+	everOpen map[string]bool
+	idleKill atomic.Int64
+	reopens  atomic.Int64
 }
 
 func NewServer(dir string, mirror bool) (*Server, error) {
@@ -134,9 +141,38 @@ func NewServer(dir string, mirror bool) (*Server, error) {
 		dir:      dir,
 		markdown: mirror,
 		idle:     30 * time.Minute,
+		started:  time.Now(),
 		stores:   map[string]*Store{},
 		counts:   map[string]*counters{},
+		everOpen: map[string]bool{},
 	}, nil
+}
+
+// migrateAll opens every registered tenant once, which runs the additive
+// schema/index migration and rebuilds the tag relation, then exits. It is safe
+// to run repeatedly and is meant to be called while the service is stopped.
+func (s *Server) migrateAll() error {
+	tenants, err := s.catalog.List()
+	if err != nil {
+		return err
+	}
+	for _, t := range tenants {
+		st, err := OpenTenant(s.dir, t.Name, false)
+		if err != nil {
+			return fmt.Errorf("%s: %w", t.Name, err)
+		}
+		res, err := st.Maint("tags")
+		closeErr := st.Close()
+		if err != nil {
+			return fmt.Errorf("%s: %w", t.Name, err)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("%s: %w", t.Name, closeErr)
+		}
+		fmt.Printf("%s: active_with_tags=%v tag_rows=%v\n",
+			t.Name, res["active_with_tags"], res["tag_rows"])
+	}
+	return nil
 }
 
 // store opens a tenant database on first use. Idle tenants are closed again by
@@ -152,6 +188,10 @@ func (s *Server) store(name string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.everOpen[name] {
+		s.reopens.Add(1)
+	}
+	s.everOpen[name] = true
 	s.stores[name] = st
 	if _, ok := s.counts[name]; !ok {
 		s.counts[name] = &counters{}
@@ -193,6 +233,7 @@ func (s *Server) sweepIdle() {
 		}
 		st.Close()
 		delete(s.stores, name)
+		s.idleKill.Add(1)
 		log.Printf("closed idle tenant %s", name)
 	}
 }
@@ -287,6 +328,144 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
+// statusRecorder keeps the response code for the HTTP metrics. Unwrap lets
+// http.ResponseController reach the real writer, so the MCP stream keeps its
+// flush and deadline behaviour through this wrapper.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusRecorder) WriteHeader(code int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusRecorder) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = 200
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusRecorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *statusRecorder) Flush() {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func statusClass(code int) string {
+	switch {
+	case code >= 500:
+		return "5xx"
+	case code >= 400:
+		return "4xx"
+	case code >= 300:
+		return "3xx"
+	case code >= 200:
+		return "2xx"
+	default:
+		return "1xx"
+	}
+}
+
+func metricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w}
+		metrics.httpInFlight.Add(1)
+		start := time.Now()
+		defer func() {
+			metrics.httpInFlight.Add(-1)
+			route := r.Pattern
+			if route == "" {
+				route = "unmatched"
+			}
+			code := rec.status
+			if code == 0 {
+				code = 200
+			}
+			metrics.observeHTTP(r.Method, route, statusClass(code), time.Since(start))
+		}()
+		next.ServeHTTP(rec, r)
+	})
+}
+
+// handleMetrics is the process-wide Prometheus surface. It carries no tenant
+// label by default: per-tenant series are high cardinality and the service
+// already isolates tenants physically. It is loopback-only, like the other
+// administrative endpoints.
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !isLoopback(r.RemoteAddr) {
+		writeErr(w, 403, "metrics endpoint is loopback only")
+		return
+	}
+	var b strings.Builder
+	metrics.render(&b)
+
+	s.mu.Lock()
+	tenants := len(s.stores)
+	var read, write sql.DBStats
+	for _, st := range s.stores {
+		rs := st.rdb.Stats()
+		read.WaitCount += rs.WaitCount
+		read.WaitDuration += rs.WaitDuration
+		read.OpenConnections += rs.OpenConnections
+		read.InUse += rs.InUse
+		read.Idle += rs.Idle
+		read.MaxOpenConnections += rs.MaxOpenConnections
+		ws := st.db.Stats()
+		write.WaitCount += ws.WaitCount
+		write.WaitDuration += ws.WaitDuration
+		write.OpenConnections += ws.OpenConnections
+		write.InUse += ws.InUse
+		write.Idle += ws.Idle
+		write.MaxOpenConnections += ws.MaxOpenConnections
+	}
+	s.mu.Unlock()
+
+	fmt.Fprintf(&b, "# HELP memvault_tenant_open Tenant databases currently open\n")
+	fmt.Fprintf(&b, "# TYPE memvault_tenant_open gauge\nmemvault_tenant_open %d\n", tenants)
+	fmt.Fprintf(&b, "# HELP memvault_tenant_idle_closed_total Tenant databases closed after the idle window\n")
+	fmt.Fprintf(&b, "# TYPE memvault_tenant_idle_closed_total counter\nmemvault_tenant_idle_closed_total %d\n", s.idleKill.Load())
+	fmt.Fprintf(&b, "# HELP memvault_tenant_reopen_total Tenant databases opened again after an idle close\n")
+	fmt.Fprintf(&b, "# TYPE memvault_tenant_reopen_total counter\nmemvault_tenant_reopen_total %d\n", s.reopens.Load())
+	fmt.Fprintf(&b, "# HELP memvault_db_open_connections Open SQLite connections by pool\n")
+	fmt.Fprintf(&b, "# TYPE memvault_db_open_connections gauge\n")
+	fmt.Fprintf(&b, "memvault_db_open_connections{pool=\"read\"} %d\n", read.OpenConnections)
+	fmt.Fprintf(&b, "memvault_db_open_connections{pool=\"write\"} %d\n", write.OpenConnections)
+	fmt.Fprintf(&b, "# HELP memvault_db_in_use_connections SQLite connections currently in use\n")
+	fmt.Fprintf(&b, "# TYPE memvault_db_in_use_connections gauge\n")
+	fmt.Fprintf(&b, "memvault_db_in_use_connections{pool=\"read\"} %d\n", read.InUse)
+	fmt.Fprintf(&b, "memvault_db_in_use_connections{pool=\"write\"} %d\n", write.InUse)
+	fmt.Fprintf(&b, "# HELP memvault_db_wait_seconds_total Time spent waiting for a SQLite connection\n")
+	fmt.Fprintf(&b, "# TYPE memvault_db_wait_seconds_total counter\n")
+	fmt.Fprintf(&b, "memvault_db_wait_seconds_total{pool=\"read\"} %g\n", read.WaitDuration.Seconds())
+	fmt.Fprintf(&b, "memvault_db_wait_seconds_total{pool=\"write\"} %g\n", write.WaitDuration.Seconds())
+	fmt.Fprintf(&b, "# HELP memvault_db_wait_count_total Connection waits by pool\n")
+	fmt.Fprintf(&b, "# TYPE memvault_db_wait_count_total counter\n")
+	fmt.Fprintf(&b, "memvault_db_wait_count_total{pool=\"read\"} %d\n", read.WaitCount)
+	fmt.Fprintf(&b, "memvault_db_wait_count_total{pool=\"write\"} %d\n", write.WaitCount)
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	fmt.Fprintf(&b, "# HELP memvault_process_heap_bytes Go heap currently allocated\n")
+	fmt.Fprintf(&b, "# TYPE memvault_process_heap_bytes gauge\nmemvault_process_heap_bytes %d\n", ms.HeapAlloc)
+	fmt.Fprintf(&b, "# HELP memvault_process_sys_bytes Go runtime memory obtained from the OS\n")
+	fmt.Fprintf(&b, "# TYPE memvault_process_sys_bytes gauge\nmemvault_process_sys_bytes %d\n", ms.Sys)
+	fmt.Fprintf(&b, "# HELP memvault_process_goroutines Goroutines currently running\n")
+	fmt.Fprintf(&b, "# TYPE memvault_process_goroutines gauge\nmemvault_process_goroutines %d\n", runtime.NumGoroutine())
+	fmt.Fprintf(&b, "# HELP memvault_process_start_time_seconds Unix time the process started\n")
+	fmt.Fprintf(&b, "# TYPE memvault_process_start_time_seconds gauge\nmemvault_process_start_time_seconds %d\n", s.started.Unix())
+	fmt.Fprintf(&b, "# HELP memvault_build_info Build identity\n")
+	fmt.Fprintf(&b, "# TYPE memvault_build_info gauge\nmemvault_build_info{version=%q,backend=%q} 1\n", version, backend)
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	io.WriteString(w, b.String())
+}
+
 func main() {
 	var (
 		addr     = flag.String("addr", "127.0.0.1:8342", "listen address")
@@ -294,6 +473,7 @@ func main() {
 		addKey   = flag.String("add-tenant", "", "register tenant as name:apikey[:note]")
 		list     = flag.Bool("list-tenants", false, "list tenants")
 		bench    = flag.Bool("bench", false, "run built-in benchmark")
+		migrate  = flag.Bool("migrate", false, "open every tenant, add new indexes, rebuild tag relations, then exit")
 		mdMirror = flag.Bool("markdown", false, "mirror memories into markdown sidecars")
 		cacheMB  = flag.Int("cache-mb", 16, "page cache per connection, in MiB")
 		mmapMB   = flag.Int("mmap-mb", 64, "memory-mapped read window, in MiB; 0 disables")
@@ -338,6 +518,11 @@ func main() {
 			fmt.Printf("%-20s %-40s %s\n", t.Name, t.Note, sha)
 		}
 		return
+	case *migrate:
+		if err := srv.migrateAll(); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	if *bench {
 		if err := runBench(*dir, *mdMirror); err != nil {
@@ -363,6 +548,7 @@ func main() {
 	mux.HandleFunc("/v1/export", srv.handleExport)
 	mux.HandleFunc("/v1/merge", srv.handleMerge)
 	mux.HandleFunc("/v1/archive", srv.handleArchive)
+	mux.HandleFunc("/v1/metrics", srv.handleMetrics)
 	mux.Handle("/mcp", srv.handleMCP())
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -377,7 +563,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           handler,
+		Handler:           metricsMiddleware(handler),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -883,18 +1069,29 @@ func (s *Server) newMCPUniverse(st *Store) *mcp.Server {
 	if digest, err := st.TagDigest(12); err == nil {
 		instructions += tagDigestInstructions(digest)
 	}
-	ms := mcp.NewServer(&mcp.Implementation{Name: "memvault", Version: "0.1.2"}, &mcp.ServerOptions{
+	ms := mcp.NewServer(&mcp.Implementation{Name: "memvault", Version: version}, &mcp.ServerOptions{
 		Instructions: instructions,
 	})
 	for _, def := range toolDefs() {
 		name, _ := def["name"].(string)
 		desc, _ := def["description"].(string)
-		ms.AddTool(&mcp.Tool{Name: name, Description: desc, InputSchema: def["inputSchema"]}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		ms.AddTool(&mcp.Tool{
+			Name:        name,
+			Description: desc,
+			InputSchema: def["inputSchema"],
+			Annotations: toolAnnotations(name),
+		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			start := time.Now()
 			var args json.RawMessage
 			if req.Params != nil {
 				args = req.Params.Arguments
 			}
 			out, err := s.callTool(st, name, args)
+			outcome := "ok"
+			if err != nil {
+				outcome = "error"
+			}
+			metrics.observeOp("mcp_tool", name, outcome, time.Since(start))
 			if err != nil {
 				return &mcp.CallToolResult{
 					IsError: true,
@@ -905,6 +1102,24 @@ func (s *Server) newMCPUniverse(st *Store) *mcp.Server {
 		})
 	}
 	return ms
+}
+
+// toolAnnotations let MCP clients reason about safety without parsing the
+// description. Destroying memory is the one destructive operation; recall is
+// read-only, and a repeated save collapses into the same row.
+func toolAnnotations(name string) *mcp.ToolAnnotations {
+	open := false
+	ann := &mcp.ToolAnnotations{OpenWorldHint: &open}
+	switch name {
+	case "mem_recall":
+		ann.ReadOnlyHint = true
+	case "mem_forget":
+		destructive := true
+		ann.DestructiveHint = &destructive
+	case "mem_save":
+		ann.IdempotentHint = true
+	}
+	return ann
 }
 
 func toolDefs() []map[string]any {
@@ -1004,6 +1219,7 @@ func (s *Server) callTool(st *Store, name string, raw json.RawMessage) (string, 
 			}
 			return jsonStr(out)
 		case len(body.IDs) > 0:
+			start := time.Now()
 			out := []Mem{}
 			for _, rawID := range body.IDs {
 				id, err := strconv.ParseInt(rawID, 10, 64)
@@ -1014,6 +1230,7 @@ func (s *Server) callTool(st *Store, name string, raw json.RawMessage) (string, 
 					out = append(out, m)
 				}
 			}
+			metrics.observeOp("recall", "ids", "ok", time.Since(start))
 			return jsonStr(out)
 		case body.Bucket != "":
 			res, err := st.Delta(parseTimeOr(orDefault(body.Since, "-7d"), 0), parseTimeOr(body.Until, 0), body.Bucket)

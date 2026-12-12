@@ -44,6 +44,9 @@ func runBench(dir string, mirror bool) error {
 
 	rng := rand.New(rand.NewSource(42))
 	n := 20000
+	if v, err := strconv.Atoi(os.Getenv("BENCH_ROWS")); err == nil && v > 0 {
+		n = v
+	}
 	base := time.Now().Unix() - 240*86400
 
 	var lat []time.Duration
@@ -64,23 +67,22 @@ func runBench(dir string, mirror bool) error {
 	}
 	saveTotal := time.Since(start)
 	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+	fmt.Fprintf(os.Stderr, "bench: saved %d rows in %.1fs\n", n, saveTotal.Seconds())
 
 	queries := []struct {
 		name string
 		q    string
+		tags []string
 	}{
-		{"en-term", "gateway"},
-		{"cn-2char", "网关"},
-		{"cn-4char", "对象存储"},
-		{"mixed", "example 记忆"},
-		{"tag-only", ""},
+		{"en-term", "gateway", nil},
+		{"cn-2char", "网关", nil},
+		{"cn-4char", "对象存储", nil},
+		{"mixed", "example 记忆", nil},
+		{"tag-only", "", []string{"时间线"}},
 	}
 	qr := map[string]map[string]float64{}
 	for _, q := range queries {
-		req := SearchReq{Query: q.q, Limit: 8}
-		if q.name == "tag-only" {
-			req.Tags = []string{"时间线"}
-		}
+		req := SearchReq{Query: q.q, Limit: 8, Tags: q.tags}
 		var ts []float64
 		for i := 0; i < 100; i++ {
 			t0 := time.Now()
@@ -95,8 +97,9 @@ func runBench(dir string, mirror bool) error {
 		}
 		sort.Float64s(ts)
 		m := map[string]float64{
-			"p50": ts[len(ts)/2],
-			"p95": ts[int(float64(len(ts))*0.95)],
+			"p50": pct(ts, 0.50),
+			"p95": pct(ts, 0.95),
+			"p99": pct(ts, 0.99),
 			"max": ts[len(ts)-1],
 		}
 		if res, _ := st.Search(req); len(res.Hits) > 0 {
@@ -104,12 +107,94 @@ func runBench(dir string, mirror bool) error {
 			m["top_score"] = res.Hits[0].Score
 		}
 		qr[q.name] = m
+		fmt.Fprintf(os.Stderr, "bench: search %s p50=%.1fms\n", q.name, m["p50"])
 	}
+
+	// profile: direct column reads backed by the partial mem_profile index
+	var profileLat []float64
+	profileRows := 0
+	for i := 0; i < 100; i++ {
+		t0 := time.Now()
+		pf, err := st.Profile(8, 8)
+		if err != nil {
+			return fmt.Errorf("profile: %w", err)
+		}
+		profileLat = append(profileLat, float64(time.Since(t0).Microseconds())/1000)
+		for _, ms := range pf {
+			profileRows += len(ms)
+		}
+	}
+	sort.Float64s(profileLat)
+	profileRows /= 100
+	fmt.Fprintf(os.Stderr, "bench: profile p50=%.1fms\n", pct(profileLat, 0.50))
+
+	// tag_counts: one grouped lookup over the memory_tags relation
+	var tagCountLat []float64
+	tagProbe := []string{"预算", "缓存", "时间线", "sqlite"}
+	for i := 0; i < 100; i++ {
+		t0 := time.Now()
+		if _, err := st.tagCounts(tagProbe); err != nil {
+			return fmt.Errorf("tag counts: %w", err)
+		}
+		tagCountLat = append(tagCountLat, float64(time.Since(t0).Microseconds())/1000)
+	}
+	sort.Float64s(tagCountLat)
+	fmt.Fprintf(os.Stderr, "bench: tag_counts p50=%.1fms\n", pct(tagCountLat, 0.50))
+
+	// digest: one cold scan, then version-cached hits, then a forced miss
+	// where eight callers coalesce onto one rebuild.
+	t0 := time.Now()
+	digest, err := st.TagDigest(20)
+	if err != nil {
+		return fmt.Errorf("digest cold: %w", err)
+	}
+	digestColdMS := float64(time.Since(t0).Microseconds()) / 1000
+	var digestWarm []float64
+	for i := 0; i < 100; i++ {
+		t0 := time.Now()
+		if _, err := st.TagDigest(20); err != nil {
+			return fmt.Errorf("digest warm: %w", err)
+		}
+		digestWarm = append(digestWarm, float64(time.Since(t0).Microseconds())/1000)
+	}
+	sort.Float64s(digestWarm)
+	fmt.Fprintf(os.Stderr, "bench: digest cold=%.1fms warm_p50=%.2fms\n", digestColdMS, pct(digestWarm, 0.50))
+
+	if _, _, err := st.Save(SaveReq{Kind: "fact", Body: "digest invalidation probe", Tags: []string{"预算"}}); err != nil {
+		return fmt.Errorf("digest probe save: %w", err)
+	}
+	missBefore := counterValue(metrics.digestTotal, "miss")
+	coalescedBefore := counterValue(metrics.digestTotal, "coalesced")
+	var digestBurst []float64
+	var dmu sync.Mutex
+	gate := make(chan struct{})
+	var dwg sync.WaitGroup
+	burstStart := time.Now()
+	for w := 0; w < 8; w++ {
+		dwg.Add(1)
+		go func() {
+			defer dwg.Done()
+			<-gate
+			t0 := time.Now()
+			st.TagDigest(20)
+			dmu.Lock()
+			digestBurst = append(digestBurst, float64(time.Since(t0).Microseconds())/1000)
+			dmu.Unlock()
+		}()
+	}
+	close(gate)
+	dwg.Wait()
+	digestBurstWall := time.Since(burstStart)
+	sort.Float64s(digestBurst)
+	digestMisses := counterValue(metrics.digestTotal, "miss") - missBefore
+	digestCoalesced := counterValue(metrics.digestTotal, "coalesced") - coalescedBefore
+	fmt.Fprintf(os.Stderr, "bench: digest burst %.1fms misses=%d coalesced=%d\n",
+		float64(digestBurstWall.Microseconds())/1000, digestMisses, digestCoalesced)
 
 	// concurrent search latency, 8 workers
 	conc := 8
 	per := 100
-	t0 := time.Now()
+	t0 = time.Now()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var latC []float64
@@ -119,7 +204,8 @@ func runBench(dir string, mirror bool) error {
 			defer wg.Done()
 			for i := 0; i < per; i++ {
 				st0 := time.Now()
-				st.Search(SearchReq{Query: queries[(w+i)%len(queries)].q, Limit: 8})
+				q := queries[(w+i)%len(queries)]
+				st.Search(SearchReq{Query: q.q, Limit: 8, Tags: q.tags})
 				mu.Lock()
 				latC = append(latC, float64(time.Since(st0).Microseconds())/1000)
 				mu.Unlock()
@@ -129,6 +215,7 @@ func runBench(dir string, mirror bool) error {
 	wg.Wait()
 	concTotal := time.Since(t0)
 	sort.Float64s(latC)
+	fmt.Fprintf(os.Stderr, "bench: concurrent %.2fs rps=%.0f\n", concTotal.Seconds(), float64(conc*per)/concTotal.Seconds())
 
 	// delta / timeline
 	t0 = time.Now()
@@ -143,6 +230,7 @@ func runBench(dir string, mirror bool) error {
 		return err
 	}
 	timelineMS := float64(time.Since(t0).Microseconds()) / 1000
+	fmt.Fprintf(os.Stderr, "bench: delta=%.1fms timeline=%.1fms\n", deltaMS, timelineMS)
 
 	// expire + archive a slice, measure storage reclaimed
 	t0 = time.Now()
@@ -160,6 +248,7 @@ func runBench(dir string, mirror bool) error {
 		return err
 	}
 	archiveMS := float64(time.Since(t0).Microseconds()) / 1000
+	fmt.Fprintf(os.Stderr, "bench: archive %.1fms rows=%d\n", archiveMS, archived)
 	opt, _ := st.Maint("optimize")
 	cp, _ := st.Maint("checkpoint")
 	vac, _ := st.Maint("vacuum")
@@ -185,12 +274,29 @@ func runBench(dir string, mirror bool) error {
 		"save_total_s": round2(saveTotal.Seconds()),
 		"save_p50_ms":  round2(float64(lat[len(lat)/2].Microseconds()) / 1000),
 		"save_p95_ms":  round2(float64(lat[int(float64(len(lat))*0.95)].Microseconds()) / 1000),
+		"save_p99_ms":  round2(float64(lat[int(float64(len(lat))*0.99)].Microseconds()) / 1000),
 		"search":       qr,
+		"profile": map[string]any{
+			"p50_ms": round2(pct(profileLat, 0.50)), "p95_ms": round2(pct(profileLat, 0.95)),
+			"p99_ms": round2(pct(profileLat, 0.99)), "rows": profileRows,
+		},
+		"tag_counts": map[string]any{
+			"p50_ms": round2(pct(tagCountLat, 0.50)), "p95_ms": round2(pct(tagCountLat, 0.95)),
+			"p99_ms": round2(pct(tagCountLat, 0.99)),
+		},
+		"digest": map[string]any{
+			"tags": digest.Total, "cold_ms": round2(digestColdMS),
+			"warm_p50_ms": round2(pct(digestWarm, 0.50)), "warm_p99_ms": round2(pct(digestWarm, 0.99)),
+			"burst_wall_ms": round2(float64(digestBurstWall.Microseconds()) / 1000),
+			"burst_p99_ms":  round2(pct(digestBurst, 0.99)),
+			"burst_misses":  digestMisses, "burst_coalesced": digestCoalesced,
+		},
 		"concurrent": map[string]any{
 			"workers": conc, "requests": conc * per, "wall_s": round2(concTotal.Seconds()),
 			"rps":    round2(float64(conc*per) / concTotal.Seconds()),
-			"p50_ms": round2(latC[len(latC)/2]),
-			"p95_ms": round2(latC[int(float64(len(latC))*0.95)]),
+			"p50_ms": round2(pct(latC, 0.50)),
+			"p95_ms": round2(pct(latC, 0.95)),
+			"p99_ms": round2(pct(latC, 0.99)),
 		},
 		"delta_ms":      round2(deltaMS),
 		"delta_buckets": len(delta.Buckets),
@@ -212,4 +318,24 @@ func runBench(dir string, mirror bool) error {
 
 func round2(f float64) float64 {
 	return float64(int64(f*100+0.5)) / 100
+}
+
+func pct(ts []float64, p float64) float64 {
+	if len(ts) == 0 {
+		return 0
+	}
+	i := int(float64(len(ts)) * p)
+	if i >= len(ts) {
+		i = len(ts) - 1
+	}
+	return ts[i]
+}
+
+func counterValue(c *counterVec, key string) uint64 {
+	for _, s := range c.snapshot() {
+		if s.key == key {
+			return s.value
+		}
+	}
+	return 0
 }

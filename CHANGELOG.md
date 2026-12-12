@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.1.3 — 2026-12-12
+
+内核热路径与可观测性。20k 语料、同机 cgo、持久连接下，MCP 固定开销从每次
+34-67ms 降到 1-5ms，关键词检索保持 4-8ms；详见 [BENCHMARKS.md](BENCHMARKS.md)。
+
+- **标签摘要缓存**：`TagDigest` 按 `dataVersion` 缓存整份标签摘要，冷 miss 用
+  single-flight 合并并发请求；结构写入才失效，`last_used_at` 的批量 touch 不失效。
+  v0.1.2 每次 MCP 请求都重扫全租户标签来拼 `initialize` 说明，这是 30ms 固定开销的来源。
+  实测 `initialize` 热路径 34.6ms → 1.0ms，`scope=tags` 66.9ms → 1.0ms（冷扫描仍为 63ms）。
+- **画像直读**：`profile` 改为按 `kind` 一次取列，配合 `mem_profile` 部分索引
+  `(kind, importance desc, last_used_at desc, created_at desc) where status='active'`，
+  去掉每条记忆一次 `Get` 的 24 次往返；库内 p50 从 12ms/kind 降到 <0.1ms，MCP 35.2ms → 1.6ms。
+- **标签关系表**：新增 `memory_tags(memory_id, tag)` 与 `(tag, memory_id)` 索引，
+  标签过滤、`tag_counts` 和摘要都走关系表；取代和软删保留标签，查询按 `status` 过滤，
+  硬删/归档才清理。标签列表 p50 21.2ms → 9.7ms，标签计数 12ms → 4.2ms。
+- **count/select 保持两条语句**：尝试用 `count(*) over ()` 合并时，SQLite 3.46 在 20k 行上
+  把计划改成按状态索引逐行重扫 FTS，页面从 6ms 退化到 1.7s；改为两条语句并用
+  `CROSS JOIN` 固定 FTS 为外循环，恢复 4ms 并稳定 p99。多一次本地往返比坏计划便宜。
+- **响应预算**：检索页按排名顺序装入，跳过超预算的条目，至少保留第一条完整返回；
+  新增 `budget_used` / `budget_limit`，不做句子中间截断。
+- **分页顺序**：先对候选重排再切 `offset`。此前先按 bm25 切窗口再重排，第二页可能重复第一页的行；
+  现在三页测试无交集。单页候选工作集上限 1000 行，深翻页仍提示改用标签或缩小时间窗。
+- **指标**：新增进程内 Prometheus 指标与回环 `/v1/metrics`，覆盖操作耗时/结局、
+  检索相位、标签摘要缓存命中、`via` 分布、结果/候选数、截断与零结果、HTTP 路由/状态类、
+  租户打开/回收/重开、连接池等待、堆/协程/启动时间。标签只取固定枚举，查询词、租户名和标签值不入标签。
+- **MCP annotations**：`mem_recall` 只读，`mem_forget` 标记为可破坏，`mem_save` 幂等，
+  全部 `openWorldHint=false`；工具调用也进入操作耗时指标。
+- **迁移**：schema 变更和 `memory_tags` 回填是增量的，首次打开租户时自动完成；
+  新增 `-migrate` 一次性打开全部租户并重建关系表，`maint?op=tags` 可幂等重建。
+  仓库新增 `migrate.sh`：停服务、备份、按服务用户迁移、重启。
+
 ## v0.1.2 — 2026-12-11
 
 - `/mcp` 改用官方 Go MCP SDK 的 Streamable HTTP 传输（stateless + JSON 响应），请求先绑定租户再交给 SDK；`GET /mcp` 从未处理的 400 `bad json` 变为 405，不再打断 agentgateway 的聚合 SSE 流。

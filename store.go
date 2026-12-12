@@ -69,6 +69,25 @@ create index if not exists mem_status on memories(status, created_at desc);
 create index if not exists mem_slot on memories(subject, slot) where slot <> '';
 create index if not exists mem_expiry on memories(expires_at) where expires_at > 0;
 create unique index if not exists mem_hash on memories(hash) where status = 'active';
+-- Profile reads three kinds from the active set in importance/reuse order.
+-- Without this the planner walks mem_status and sorts every active row.
+create index if not exists mem_profile
+  on memories(kind, importance desc, last_used_at desc, created_at desc)
+  where status = 'active';
+
+-- Tag membership is a relation, not a substring of the tags column. The
+-- padded-LIKE probe could not use an index and scanned every active row.
+create table if not exists memory_tags(
+  memory_id integer not null,
+  tag text not null,
+  primary key(memory_id, tag)
+) without rowid;
+create index if not exists memory_tags_tag on memory_tags(tag, memory_id);
+
+create table if not exists meta(
+  k text primary key,
+  v text not null
+);
 
 create table if not exists archived(
   id integer primary key,
@@ -150,6 +169,17 @@ type Store struct {
 	touchLast time.Time
 
 	lastUsed atomic.Int64
+
+	// dataVersion moves on every structural write. Cached aggregates keyed on
+	// it stay exact within this process; touch flushes deliberately leave it
+	// alone, so last_used_at in a cached digest can lag a few seconds.
+	dataVersion atomic.Uint64
+
+	digestMu    sync.Mutex
+	digestValid bool
+	digestVer   uint64
+	digestVal   TagSummary
+	digestWait  chan struct{}
 }
 
 // Idle reports how long the tenant has gone without a request.
@@ -270,6 +300,11 @@ type SearchResult struct {
 	Offset    int   `json:"offset"`
 	HasMore   bool  `json:"has_more"`
 	Truncated bool  `json:"truncated,omitempty"`
+	// BudgetUsed is the estimated serialised size of the returned hits;
+	// BudgetLimit is the hard page budget. They let a caller see how close the
+	// page came to the cap without guessing from the text.
+	BudgetUsed  int `json:"budget_used,omitempty"`
+	BudgetLimit int `json:"budget_limit,omitempty"`
 	// TagCounts reports each requested tag's current active population. Total
 	// answers "how many rows match every filter"; this answers "how big is the
 	// tag itself", which is what a caller needs before narrowing by it.
@@ -313,6 +348,11 @@ func OpenTenant(dir, tenant string, mirror bool) (*Store, error) {
 	}
 	rdb.SetMaxOpenConns(6)
 	st := &Store{db: db, rdb: rdb, dir: dir, path: path, markdown: mirror}
+	if err := st.ensureTagIndex(); err != nil {
+		st.rdb.Close()
+		st.db.Close()
+		return nil, err
+	}
 	st.markUsed()
 	return st, nil
 }
@@ -330,6 +370,109 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+func (s *Store) bumpDataVersion() { s.dataVersion.Add(1) }
+
+// insertTagsTx writes the tag relation for one memory. Tags arrive in the
+// same underscore-normalised form cleanTags produces, so a filter can hit the
+// (tag, memory_id) index directly. Superseded and soft-deleted rows keep their
+// tags; status filtering happens on the join.
+func insertTagsTx(tx *sql.Tx, id int64, tags []string) error {
+	if len(tags) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	args := make([]any, 0, len(tags)*2)
+	b.WriteString(`insert or ignore into memory_tags(memory_id, tag) values `)
+	for i, tag := range tags {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?,?)")
+		args = append(args, id, tag)
+	}
+	_, err := tx.Exec(b.String(), args...)
+	return err
+}
+
+func deleteTagsTx(tx *sql.Tx, id int64) error {
+	_, err := tx.Exec(`delete from memory_tags where memory_id=?`, id)
+	return err
+}
+
+// ensureTagIndex backfills memory_tags once for databases created before the
+// relation existed. The marker lives in meta so a normal open is one SELECT.
+func (s *Store) ensureTagIndex() error {
+	var v string
+	err := s.db.QueryRow(`select v from meta where k='tag_index'`).Scan(&v)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return s.rebuildTagIndex()
+}
+
+// rebuildTagIndex drops and repopulates memory_tags from every row that carries
+// tags, including superseded and soft-deleted rows. It runs in one write
+// transaction, so a crash leaves the old table and the migration marker
+// untouched.
+func (s *Store) rebuildTagIndex() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`delete from memory_tags`); err != nil {
+		return err
+	}
+	lastID := int64(0)
+	for {
+		rows, err := tx.Query(`select id, tags from memories
+			where tags<>'' and id>? order by id limit 500`, lastID)
+		if err != nil {
+			return err
+		}
+		type row struct {
+			id   int64
+			tags string
+		}
+		batch := make([]row, 0, 500)
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.id, &r.tags); err != nil {
+				rows.Close()
+				return err
+			}
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if len(batch) == 0 {
+			break
+		}
+		for _, r := range batch {
+			lastID = r.id
+			if err := insertTagsTx(tx, r.id, strings.Fields(r.tags)); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`insert into meta(k,v) values('tag_index','1')
+		on conflict(k) do update set v=excluded.v`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.bumpDataVersion()
+	return nil
+}
+
 func now() int64 { return time.Now().Unix() }
 
 func normHash(title, body string) string {
@@ -342,7 +485,16 @@ func (s *Store) log(action string, id int64, detail string) {
 	s.db.Exec(`insert into events(at, action, memory_id, detail) values(?,?,?,?)`, now(), action, id, detail)
 }
 
-func (s *Store) Save(r SaveReq) (Mem, bool, error) {
+func (s *Store) Save(r SaveReq) (mem Mem, dup bool, err error) {
+	start := time.Now()
+	outcome := "insert"
+	defer func() {
+		if err != nil {
+			outcome = "error"
+		}
+		metrics.observeOp("save", "save", outcome, time.Since(start))
+		metrics.incSaveOutcome(outcome)
+	}()
 	if strings.TrimSpace(r.Body) == "" {
 		return Mem{}, false, errors.New("body is required")
 	}
@@ -372,12 +524,17 @@ func (s *Store) Save(r SaveReq) (Mem, bool, error) {
 	hash := normHash(r.Title, r.Body)
 
 	var existing int64
-	err := s.rdb.QueryRow(`select id from memories where hash=? and status='active'`, hash).Scan(&existing)
+	err = s.rdb.QueryRow(`select id from memories where hash=? and status='active'`, hash).Scan(&existing)
 	if err == nil {
-		s.db.Exec(`update memories set last_used_at=?, use_count=use_count+1, importance=max(importance,?) where id=?`,
+		_, err = s.db.Exec(`update memories set last_used_at=?, use_count=use_count+1, importance=max(importance,?) where id=?`,
 			now(), clampInt(r.Importance, 1, 5), existing)
-		m, err := s.Get(existing)
-		return m, true, err
+		if err != nil {
+			return Mem{}, false, err
+		}
+		s.bumpDataVersion()
+		m, gerr := s.Get(existing)
+		outcome = "duplicate"
+		return m, true, gerr
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Mem{}, false, err
@@ -391,18 +548,32 @@ func (s *Store) Save(r SaveReq) (Mem, bool, error) {
 	if len(r.Payload) > 0 {
 		payload = string(r.Payload)
 	}
-	res, err := s.db.Exec(`insert into memories(
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Mem{}, false, err
+	}
+	res, err := tx.Exec(`insert into memories(
 		kind, tier, subject, slot, title, body, tags, tags_fts, grams, importance, confidence,
 		valid_from, occurred_at, created_at, updated_at, expires_at, hash, source, payload)
 		values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		kind, tier, r.Subject, r.Slot, r.Title, r.Body,
-		strings.Join(cleanTags(r.Tags), " "), tagsForFTS(r.Tags), gramsForFTS(r.Title, r.Body),
+		strings.Join(r.Tags, " "), tagsForFTS(r.Tags), gramsForFTS(r.Title, r.Body),
 		clampInt(r.Importance, 1, 5), clampInt(r.Confidence, 1, 5),
 		validFrom, occurred, ts, ts, expires, hash, r.Source, payload)
 	if err != nil {
+		tx.Rollback()
 		return Mem{}, false, err
 	}
 	id, _ := res.LastInsertId()
+	if err := insertTagsTx(tx, id, r.Tags); err != nil {
+		tx.Rollback()
+		return Mem{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Mem{}, false, err
+	}
+	s.bumpDataVersion()
 	s.log("save", id, kind)
 
 	if r.Slot != "" {
@@ -426,9 +597,26 @@ func (s *Store) supersede(subject, slot string, keep int64) {
 		olds = append(olds, id)
 	}
 	rows.Close()
+	if len(olds) == 0 {
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	ts := now()
 	for _, id := range olds {
-		s.db.Exec(`update memories set status='superseded', superseded_by=?, valid_to=?, updated_at=? where id=?`,
-			keep, now(), now(), id)
+		if _, err := tx.Exec(`update memories set status='superseded', superseded_by=?, valid_to=?, updated_at=? where id=?`,
+			keep, ts, ts, id); err != nil {
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return
+	}
+	s.bumpDataVersion()
+	for _, id := range olds {
 		s.log("supersede", id, fmt.Sprintf("superseded_by=%d", keep))
 	}
 }
@@ -465,7 +653,15 @@ type UpdateReq struct {
 	Status     *string  `json:"status"`
 }
 
-func (s *Store) Update(r UpdateReq) (Mem, error) {
+func (s *Store) Update(r UpdateReq) (out Mem, err error) {
+	start := time.Now()
+	defer func() {
+		outcome := "ok"
+		if err != nil {
+			outcome = "error"
+		}
+		metrics.observeOp("update", "update", outcome, time.Since(start))
+	}()
 	m, err := s.Get(r.ID)
 	if err != nil {
 		return Mem{}, err
@@ -497,14 +693,29 @@ func (s *Store) Update(r UpdateReq) (Mem, error) {
 	if r.Status != nil {
 		m.Status = *r.Status
 	}
-	_, err = s.db.Exec(`update memories set title=?, body=?, tags=?, tags_fts=?, grams=?, importance=?, tier=?, kind=?,
-		occurred_at=?, expires_at=?, status=?, updated_at=?, hash=? where id=?`,
-		m.Title, m.Body, strings.Join(cleanTags(m.Tags), " "), tagsForFTS(m.Tags),
-		gramsForFTS(m.Title, m.Body), m.Importance, m.Tier, m.Kind,
-		m.OccurredAt, m.ExpiresAt, m.Status, now(), normHash(m.Title, m.Body), m.ID)
+	clean := cleanTags(m.Tags)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return Mem{}, err
 	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`update memories set title=?, body=?, tags=?, tags_fts=?, grams=?, importance=?, tier=?, kind=?,
+		occurred_at=?, expires_at=?, status=?, updated_at=?, hash=? where id=?`,
+		m.Title, m.Body, strings.Join(clean, " "), tagsForFTS(clean),
+		gramsForFTS(m.Title, m.Body), m.Importance, m.Tier, m.Kind,
+		m.OccurredAt, m.ExpiresAt, m.Status, now(), normHash(m.Title, m.Body), m.ID); err != nil {
+		return Mem{}, err
+	}
+	if err = deleteTagsTx(tx, m.ID); err != nil {
+		return Mem{}, err
+	}
+	if err = insertTagsTx(tx, m.ID, clean); err != nil {
+		return Mem{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Mem{}, err
+	}
+	s.bumpDataVersion()
 	s.log("update", m.ID, "")
 	s.mirrorMarkdown(m.ID)
 	return s.Get(m.ID)
@@ -522,9 +733,22 @@ const (
 	// previewChars bounds each hit; answerBudget bounds the whole page.
 	previewChars = 120
 	answerBudget = 3500
+	// maxCandidateRows caps one page's rerank working set. Deep offsets are
+	// already discouraged by the hint; this keeps a hostile offset from
+	// materialising the whole tenant.
+	maxCandidateRows = 1000
 )
 
 func (s *Store) Search(req SearchReq) (SearchResult, error) {
+	start := time.Now()
+	ok := false
+	defer func() {
+		outcome := "error"
+		if ok {
+			outcome = "ok"
+		}
+		metrics.observeOp("recall", "search", outcome, time.Since(start))
+	}()
 	if req.Limit <= 0 {
 		req.Limit = defaultPage
 	}
@@ -547,14 +771,11 @@ func (s *Store) Search(req SearchReq) (SearchResult, error) {
 		timeCol = "m.valid_from"
 	}
 
+	// The FTS predicate lives in its own CTE; the outer WHERE keeps only the
+	// filters that apply to the memory row. That split lets one statement
+	// return the page and its exact total via count(*) over ().
 	var where []string
 	var args []any
-	// Columns are qualified with m. because an FTS query joins mem_fts, which
-	// has its own title/body/tags columns; an unqualified name is an error there.
-	if match != "" {
-		where = append(where, "mem_fts match ?")
-		args = append(args, match)
-	}
 	if len(req.Kinds) > 0 {
 		where = append(where, "m.kind in ("+placeholders(len(req.Kinds))+")")
 		for _, k := range req.Kinds {
@@ -568,13 +789,17 @@ func (s *Store) Search(req SearchReq) (SearchResult, error) {
 		}
 	}
 	if len(req.Tags) > 0 {
-		// Tags are stored space-joined, so probe the padded string for a whole
-		// token; a bare LIKE '%x%' would also match fragments of longer tags.
-		// Multiple tags are AND-ed: a filter that widens with every value is
-		// useless for cutting a result set down.
+		// memory_tags is maintained on every status/tag change, so this probe
+		// uses the (tag, memory_id) index instead of scanning the padded tag
+		// string of every active row. Multiple tags are AND-ed: a filter that
+		// widens with every value is useless for cutting a result set down.
 		for _, t := range req.Tags {
-			where = append(where, `(' '||m.tags||' ' like ? escape '\')`)
-			args = append(args, "% "+likeEscape(tagToken(t))+" %")
+			tok := tagToken(t)
+			if tok == "" {
+				continue
+			}
+			where = append(where, "m.id in (select memory_id from memory_tags where tag=?)")
+			args = append(args, tok)
 		}
 	}
 	status := defaultStr(req.Status, "active")
@@ -591,42 +816,44 @@ func (s *Store) Search(req SearchReq) (SearchResult, error) {
 		args = append(args, req.Until)
 	}
 
-	var total int
-	countQ := `select count(*) from memories m`
-	if match != "" {
-		// CROSS JOIN fixes the join order: FTS first, then a rowid lookup per
-		// hit. Left to itself the planner can pick the status index as the
-		// outer loop and probe the FTS table once per active row, which turns a
-		// 30-row lookup into a full scan of the corpus.
-		countQ = `select count(*) from mem_fts f cross join memories m`
-		where = append([]string{"m.id=f.rowid"}, where...)
-	}
-	if err := s.rdb.QueryRow(countQ+" where "+strings.Join(where, " and "), args...).Scan(&total); err != nil {
-		return SearchResult{}, err
-	}
-
 	selectCols := `m.id, m.kind, m.tier, m.subject, m.slot, m.title, substr(m.body,1,400), m.tags,
 		m.importance, m.status, m.occurred_at, m.created_at, m.valid_from, m.valid_to, m.expires_at, m.use_count, m.last_used_at`
+	queryStart := time.Now()
+	// Count and page are separate statements, so a concurrent write can land
+	// between them. A read transaction would make total and hits share one
+	// snapshot, but the extra begin/commit on every recall costs more than the
+	// rare one-row skew is worth.
+	total, err := s.countSearch(match, where, args)
+	if err != nil {
+		return SearchResult{}, err
+	}
 	var rows *sql.Rows
-	var err error
 	if match != "" {
-		// Column order is title, body, tags, grams. Tags carry the heaviest
-		// weight because they are the caller's own mnemonics: a term that the
-		// agent chose as a hook is a better signal than the same term buried in
-		// prose. Grams only exist to make unsegmented CJK searchable, so they
-		// rank below the real text.
+		// CROSS JOIN pins the FTS table as the outer loop. Left to itself the
+		// planner can drive from mem_status and rescan mem_fts once per active
+		// row, turning a 6 ms page into 1.7 s on a 20k corpus.
+		ftsWhere := append([]string{"m.id=f.rowid", "mem_fts match ?"}, where...)
 		q := `select ` + selectCols + `, bm25(mem_fts, 3.0, 1.0, 10.0, 0.5) as rank
-			from mem_fts f cross join memories m
-			where ` + strings.Join(where, " and ") + `
-			order by rank limit ? offset ?`
-		args = append(args, req.Limit*candidatesMul, req.Offset)
-		rows, err = s.rdb.Query(q, args...)
+		from mem_fts f cross join memories m
+		where ` + strings.Join(ftsWhere, " and ") + `
+		order by rank limit ?`
+		qargs := make([]any, 0, len(args)+3)
+		qargs = append(qargs, match)
+		qargs = append(qargs, args...)
+		qargs = append(qargs, fetchRows(req))
+		rows, err = s.rdb.Query(q, qargs...)
 	} else {
-		q := `select ` + selectCols + `, 0.0 as rank from memories m
-			where ` + strings.Join(where, " and ") + `
-			order by m.importance desc, ` + timeCol + ` desc limit ? offset ?`
-		args = append(args, req.Limit*candidatesMul, req.Offset)
-		rows, err = s.rdb.Query(q, args...)
+		whereSQL := ""
+		if len(where) > 0 {
+			whereSQL = " where " + strings.Join(where, " and ")
+		}
+		q := `select ` + selectCols + `, 0.0 as rank
+			from memories m` + whereSQL + `
+			order by m.importance desc, ` + timeCol + ` desc limit ?`
+		qargs := make([]any, 0, len(args)+2)
+		qargs = append(qargs, args...)
+		qargs = append(qargs, fetchRows(req))
+		rows, err = s.rdb.Query(q, qargs...)
 	}
 	if err != nil {
 		return SearchResult{}, err
@@ -653,7 +880,10 @@ func (s *Store) Search(req SearchReq) (SearchResult, error) {
 	if err := rows.Err(); err != nil {
 		return SearchResult{}, err
 	}
+	candidateCount := len(hits)
+	metrics.observePhase("query", time.Since(queryStart))
 
+	rerankStart := time.Now()
 	// Rerank the FTS candidate set. Tags are the agent's own mnemonics, so a
 	// row whose tags cover the query is deliberately placed above rows that
 	// only mention the words in their text: tag coverage is a tier, the blend
@@ -712,42 +942,87 @@ func (s *Store) Search(req SearchReq) (SearchResult, error) {
 		h.Body = ""
 	}
 	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
+	// Rerank before applying the offset: the SQL window is ordered by bm25,
+	// but the returned page is ordered by the blended score. Slicing the SQL
+	// window first lets a row from page 1 reappear on page 2.
+	if req.Offset >= len(hits) {
+		hits = []Hit{}
+	} else {
+		hits = hits[req.Offset:]
+	}
 	if len(hits) > req.Limit {
 		hits = hits[:req.Limit]
 	}
+	hits, budgetUsed, truncated := selectWithinBudget(hits, answerBudget)
+	metrics.observePhase("rerank", time.Since(rerankStart))
 
-	// Hard budget: drop the lowest-ranked hits until the page fits. A caller
-	// that needs everything pages through with offset.
-	truncated := false
-	for len(hits) > 1 && estimateHits(hits) > answerBudget {
-		hits = hits[:len(hits)-1]
-		truncated = true
-	}
-	if len(hits) > 0 && estimateHits(hits) > answerBudget {
-		hits[0].Preview = preview("", hits[0].Preview, 60)
-		truncated = true
-	}
 	if len(hits) > 0 {
+		touchStart := time.Now()
 		ids := make([]int64, 0, len(hits))
 		for _, h := range hits {
 			ids = append(ids, h.ID)
 		}
 		s.touch(ids)
+		metrics.observePhase("touch", time.Since(touchStart))
 	}
+	tagStart := time.Now()
 	counts, err := s.tagCounts(req.Tags)
+	metrics.observePhase("tag_counts", time.Since(tagStart))
 	if err != nil {
 		return SearchResult{}, err
 	}
 	res := SearchResult{
-		Hits:      hits,
-		Total:     total,
-		Offset:    req.Offset,
-		HasMore:   req.Offset+len(hits) < total,
-		Truncated: truncated,
-		TagCounts: counts,
+		Hits:        hits,
+		Total:       total,
+		Offset:      req.Offset,
+		HasMore:     req.Offset+len(hits) < total,
+		Truncated:   truncated,
+		BudgetUsed:  budgetUsed,
+		BudgetLimit: answerBudget,
+		TagCounts:   counts,
 	}
 	res.Hint = pageHint(res)
+	metrics.observeSearch(candidateCount, len(hits), truncated, len(hits) == 0)
+	for _, h := range hits {
+		metrics.incVia(h.Via)
+	}
+	ok = true
 	return res, nil
+}
+
+func fetchRows(req SearchReq) int {
+	n := req.Offset + req.Limit*candidatesMul
+	if n > maxCandidateRows {
+		n = maxCandidateRows
+	}
+	return n
+}
+
+// countSearch returns the exact total for the active filters. The CROSS JOIN
+// keeps the FTS table as the outer loop; without it the planner can probe the
+// virtual table once per active memory and turn a millisecond count into
+// seconds on a 20k corpus.
+func (s *Store) countSearch(match string, where []string, args []any) (int, error) {
+	var n int
+	if match != "" {
+		w := append([]string{"m.id=f.rowid", "mem_fts match ?"}, where...)
+		qargs := make([]any, 0, len(args)+1)
+		qargs = append(qargs, match)
+		qargs = append(qargs, args...)
+		q := `select count(*) from mem_fts f cross join memories m where ` + strings.Join(w, " and ")
+		if err := s.rdb.QueryRow(q, qargs...).Scan(&n); err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
+	q := `select count(*) from memories m`
+	if len(where) > 0 {
+		q += ` where ` + strings.Join(where, " and ")
+	}
+	if err := s.rdb.QueryRow(q, args...).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // tagCounts returns the active population of each requested tag. It ignores
@@ -757,7 +1032,11 @@ func (s *Store) tagCounts(tags []string) ([]TagCount, error) {
 	if len(tags) == 0 {
 		return nil, nil
 	}
-	out := make([]TagCount, 0, len(tags))
+	type requested struct {
+		label string
+		token string
+	}
+	reqs := make([]requested, 0, len(tags))
 	seen := map[string]bool{}
 	for _, t := range tags {
 		tok := tagToken(t)
@@ -765,20 +1044,41 @@ func (s *Store) tagCounts(tags []string) ([]TagCount, error) {
 			continue
 		}
 		seen[tok] = true
+		reqs = append(reqs, requested{label: t, token: tok})
+	}
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(reqs))
+	for i, r := range reqs {
+		args[i] = r.token
+	}
+	rows, err := s.rdb.Query(`select t.tag, count(*) from memory_tags t
+		join memories m on m.id=t.memory_id
+		where m.status='active' and t.tag in (`+placeholders(len(reqs))+`) group by t.tag`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var tag string
 		var n int
-		err := s.rdb.QueryRow(`select count(*) from memories
-			where status='active' and (' '||tags||' ' like ? escape '\')`,
-			"% "+likeEscape(tok)+" %").Scan(&n)
-		if err != nil {
+		if err := rows.Scan(&tag, &n); err != nil {
 			return nil, err
 		}
-		out = append(out, TagCount{Tag: t, Count: n})
+		counts[tag] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]TagCount, 0, len(reqs))
+	for _, r := range reqs {
+		out = append(out, TagCount{Tag: r.label, Count: counts[r.token]})
 	}
 	return out, nil
 }
 
-// estimateHits approximates the serialised size of a page; memory text is
-// mostly CJK, so bytes are a fair proxy for what will hit the context window.
 // pageHint nudges the caller toward narrowing instead of paging. It fires on
 // the second page onward and whenever the candidate set is large.
 func pageHint(r SearchResult) string {
@@ -795,12 +1095,36 @@ func pageHint(r SearchResult) string {
 	return ""
 }
 
-func estimateHits(hits []Hit) int {
-	n := 0
+// estimateHit approximates the serialised size of one hit; memory text is
+// mostly CJK, so bytes are a fair proxy for what will hit the context window.
+func estimateHit(h Hit) int {
+	return 60 + len(h.Title) + len(h.Preview) + 12*len(h.Tags)
+}
+
+// selectWithinBudget spends the page budget in rank order. An oversized hit
+// skips itself instead of evicting every shorter hit behind it, and a page
+// that matched something always returns at least its top hit whole: an empty
+// answer reads as "no such memory", while a sentence cut in half claims
+// something the memory never said.
+func selectWithinBudget(hits []Hit, budget int) ([]Hit, int, bool) {
+	kept := make([]Hit, 0, len(hits))
+	used := 0
+	skipped := false
 	for _, h := range hits {
-		n += 60 + len(h.Title) + len(h.Preview) + 12*len(h.Tags)
+		n := estimateHit(h)
+		if used+n > budget {
+			skipped = true
+			continue
+		}
+		kept = append(kept, h)
+		used += n
 	}
-	return n
+	if len(kept) == 0 && len(hits) > 0 {
+		kept = append(kept, hits[0])
+		used = estimateHit(hits[0])
+		skipped = true
+	}
+	return kept, used, skipped
 }
 
 type TimelineEntry struct {
@@ -1025,70 +1349,110 @@ func (s *Store) Supersede(ids []int64, by int64) (int, error) {
 			s.removeMarkdown(id)
 		}
 	}
+	if n > 0 {
+		s.bumpDataVersion()
+	}
 	return n, nil
 }
 
-func (s *Store) Forget(ids []int64, hard bool) (int, error) {
-	n := 0
-	for _, id := range ids {
-		if hard {
-			res, err := s.db.Exec(`delete from memories where id=?`, id)
-			if err != nil {
-				return n, err
-			}
-			affected, _ := res.RowsAffected()
-			n += int(affected)
-			s.log("forget", id, "hard")
-			s.removeMarkdown(id)
-			continue
+func (s *Store) Forget(ids []int64, hard bool) (n int, err error) {
+	start := time.Now()
+	defer func() {
+		outcome := "ok"
+		if err != nil {
+			outcome = "error"
 		}
-		res, err := s.db.Exec(`update memories set status='deleted', updated_at=? where id=?`, now(), id)
+		metrics.observeOp("forget", "forget", outcome, time.Since(start))
+	}()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	ts := now()
+	for _, id := range ids {
+		var res sql.Result
+		if hard {
+			res, err = tx.Exec(`delete from memories where id=?`, id)
+		} else {
+			res, err = tx.Exec(`update memories set status='deleted', updated_at=? where id=?`, ts, id)
+		}
 		if err != nil {
 			return n, err
 		}
 		affected, _ := res.RowsAffected()
 		n += int(affected)
-		s.log("forget", id, "soft")
+		if hard {
+			if err := deleteTagsTx(tx, id); err != nil {
+				return n, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return n, err
+	}
+	if n > 0 {
+		s.bumpDataVersion()
+	}
+	for _, id := range ids {
+		if hard {
+			s.log("forget", id, "hard")
+			s.removeMarkdown(id)
+		} else {
+			s.log("forget", id, "soft")
+		}
 	}
 	return n, nil
 }
 
-func (s *Store) Profile(coreLimit, factLimit int) (map[string][]Mem, error) {
+func (s *Store) Profile(coreLimit, factLimit int) (out map[string][]Mem, err error) {
+	start := time.Now()
+	defer func() {
+		outcome := "ok"
+		if err != nil {
+			outcome = "error"
+		}
+		metrics.observeOp("recall", "profile", outcome, time.Since(start))
+	}()
 	if coreLimit <= 0 {
 		coreLimit = 8
 	}
 	if factLimit <= 0 {
 		factLimit = 8
 	}
-	out := map[string][]Mem{}
+	out = map[string][]Mem{}
 	for _, key := range []string{"pref", "fact", "task"} {
 		limit := factLimit
 		if key == "pref" {
 			limit = coreLimit
 		}
-		rows, err := s.rdb.Query(`select id from memories
-			where status='active' and kind=? order by importance desc, last_used_at desc, created_at desc limit ?`,
-			key, limit)
+		rows, err := s.rdb.Query(`select id, kind, tier, subject, slot, title, body, tags, importance, confidence,
+			status, occurred_at, created_at, updated_at, valid_from, valid_to, expires_at, use_count, last_used_at, source
+			from memories where status='active' and kind=?
+			order by importance desc, last_used_at desc, created_at desc limit ?`, key, limit)
 		if err != nil {
 			return out, err
 		}
-		var ids []int64
-		for rows.Next() {
-			var id int64
-			rows.Scan(&id)
-			ids = append(ids, id)
-		}
-		rows.Close()
 		list := []Mem{}
-		for _, id := range ids {
-			m, err := s.Get(id)
-			if err != nil {
-				continue
+		for rows.Next() {
+			var m Mem
+			var tags string
+			if err := rows.Scan(&m.ID, &m.Kind, &m.Tier, &m.Subject, &m.Slot, &m.Title, &m.Body, &tags,
+				&m.Importance, &m.Confidence, &m.Status, &m.OccurredAt, &m.CreatedAt, &m.UpdatedAt,
+				&m.ValidFrom, &m.ValidTo, &m.ExpiresAt, &m.UseCount, &m.LastUsed, &m.Source); err != nil {
+				rows.Close()
+				return out, err
 			}
+			m.Tags = splitTags(tags)
 			m.Preview = preview(m.Title, m.Body, 180)
 			m.Body = ""
 			list = append(list, m)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return out, err
+		}
+		rows.Close()
 		out[key] = list
 	}
 	return out, nil
@@ -1110,17 +1474,87 @@ type TagSummary struct {
 }
 
 // TagDigest aggregates tags on active memories. A new session can read the
-// vocabulary earlier sessions used without paging through memories. Counting
-// per row keeps a tag repeated inside one memory from inflating its weight.
-func (s *Store) TagDigest(limit int) (TagSummary, error) {
+// vocabulary earlier sessions used without paging through memories. The full
+// digest is cached per dataVersion; callers slice it to their limit, so the
+// per-request initialize path does not rescan the tenant.
+func (s *Store) TagDigest(limit int) (out TagSummary, err error) {
+	start := time.Now()
+	defer func() {
+		outcome := "ok"
+		if err != nil {
+			outcome = "error"
+		}
+		metrics.observeOp("recall", "tags", outcome, time.Since(start))
+	}()
 	if limit <= 0 {
 		limit = 20
 	}
 	if limit > 100 {
 		limit = 100
 	}
-	rows, err := s.rdb.Query(`select tags, last_used_at, updated_at, created_at
-		from memories where status='active' and tags <> ''`)
+	all, err := s.tagDigestCached()
+	if err != nil {
+		return TagSummary{}, err
+	}
+	n := limit
+	if n > len(all.Tags) {
+		n = len(all.Tags)
+	}
+	tags := make([]TagStat, n)
+	copy(tags, all.Tags[:n])
+	return TagSummary{Tags: tags, Total: all.Total}, nil
+}
+
+func (s *Store) tagDigestCached() (TagSummary, error) {
+	waited := false
+	for {
+		version := s.dataVersion.Load()
+		s.digestMu.Lock()
+		if s.digestValid && s.digestVer == version && s.digestWait == nil {
+			val := s.digestVal
+			s.digestMu.Unlock()
+			if !waited {
+				metrics.observeDigest(0, "hit")
+			}
+			return val, nil
+		}
+		if s.digestWait != nil {
+			ch := s.digestWait
+			s.digestMu.Unlock()
+			metrics.observeDigest(0, "coalesced")
+			waited = true
+			<-ch
+			continue
+		}
+		ch := make(chan struct{})
+		s.digestWait = ch
+		s.digestMu.Unlock()
+
+		start := time.Now()
+		val, err := s.tagDigestAll()
+		elapsed := time.Since(start)
+
+		s.digestMu.Lock()
+		if err == nil {
+			s.digestVal = val
+			s.digestVer = version
+			s.digestValid = true
+		}
+		s.digestWait = nil
+		close(ch)
+		s.digestMu.Unlock()
+		metrics.observeDigest(elapsed, "miss")
+		return val, err
+	}
+}
+
+// tagDigestAll reads the relation rather than splitting the padded string of
+// every memory. It runs only on a cache miss, so even a cold tenant pays it
+// once per structural write at most.
+func (s *Store) tagDigestAll() (TagSummary, error) {
+	rows, err := s.rdb.Query(`select t.tag, m.last_used_at, m.updated_at, m.created_at
+		from memory_tags t join memories m on m.id = t.memory_id
+		where m.status='active'`)
 	if err != nil {
 		return TagSummary{}, err
 	}
@@ -1132,9 +1566,9 @@ func (s *Store) TagDigest(limit int) (TagSummary, error) {
 	}
 	seen := map[string]*tagAgg{}
 	for rows.Next() {
-		var raw string
+		var tag string
 		var lastUsed, updated, created int64
-		if err := rows.Scan(&raw, &lastUsed, &updated, &created); err != nil {
+		if err := rows.Scan(&tag, &lastUsed, &updated, &created); err != nil {
 			return TagSummary{}, err
 		}
 		latest := lastUsed
@@ -1144,21 +1578,14 @@ func (s *Store) TagDigest(limit int) (TagSummary, error) {
 		if created > latest {
 			latest = created
 		}
-		rowTags := map[string]bool{}
-		for _, tag := range strings.Fields(raw) {
-			if rowTags[tag] {
-				continue
-			}
-			rowTags[tag] = true
-			a := seen[tag]
-			if a == nil {
-				a = &tagAgg{}
-				seen[tag] = a
-			}
-			a.count++
-			if latest > a.latest {
-				a.latest = latest
-			}
+		a := seen[tag]
+		if a == nil {
+			a = &tagAgg{}
+			seen[tag] = a
+		}
+		a.count++
+		if latest > a.latest {
+			a.latest = latest
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1182,11 +1609,7 @@ func (s *Store) TagDigest(limit int) (TagSummary, error) {
 		}
 		return out[i].Tag < out[j].Tag
 	})
-	total := len(out)
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return TagSummary{Tags: out, Total: total}, nil
+	return TagSummary{Tags: out, Total: len(out)}, nil
 }
 
 func (s *Store) Archive(ids []int64, reason string) (int, error) {
@@ -1219,6 +1642,11 @@ func (s *Store) Archive(ids []int64, reason string) (int, error) {
 		return 0, err
 	}
 	defer del.Close()
+	delTags, err := tx.Prepare(`delete from memory_tags where memory_id=?`)
+	if err != nil {
+		return 0, err
+	}
+	defer delTags.Close()
 	ev, err := tx.Prepare(`insert into events(at, action, memory_id, detail) values(?,?,?,?)`)
 	if err != nil {
 		return 0, err
@@ -1245,11 +1673,15 @@ func (s *Store) Archive(ids []int64, reason string) (int, error) {
 		if _, err := del.Exec(id); err != nil {
 			continue
 		}
+		delTags.Exec(id)
 		ev.Exec(ts, "archive", id, reason)
 		n++
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	if n > 0 {
+		s.bumpDataVersion()
 	}
 	if s.markdown {
 		for _, id := range ids {
@@ -1362,14 +1794,16 @@ func (s *Store) DailyStats(days int) ([]map[string]any, error) {
 
 func (s *Store) Stats() (map[string]any, error) {
 	out := map[string]any{}
-	var active, archived, events, bytes int64
+	var active, archived, events, tagRows, bytes int64
 	s.db.QueryRow(`select count(*) from memories where status='active'`).Scan(&active)
 	s.db.QueryRow(`select count(*) from archived`).Scan(&archived)
 	s.db.QueryRow(`select count(*) from events`).Scan(&events)
+	s.db.QueryRow(`select count(*) from memory_tags`).Scan(&tagRows)
 	bytes = diskUsage(s.path)
 	out["active"] = active
 	out["archived"] = archived
 	out["events"] = events
+	out["tag_rows"] = tagRows
 	out["db_bytes"] = bytes
 	out["path"] = s.path
 	return out, nil
@@ -1451,6 +1885,17 @@ func (s *Store) Maint(op string) (map[string]any, error) {
 		}
 		rows.Close()
 		res["dup_groups"] = groups
+		return res, nil
+	case "tags":
+		if err := s.rebuildTagIndex(); err != nil {
+			return res, err
+		}
+		var active, tagRows int
+		s.db.QueryRow(`select count(*) from memories where status='active' and tags<>''`).Scan(&active)
+		s.db.QueryRow(`select count(*) from memory_tags`).Scan(&tagRows)
+		res["rebuilt"] = true
+		res["active_with_tags"] = active
+		res["tag_rows"] = tagRows
 		return res, nil
 	}
 	return res, fmt.Errorf("unknown op %q", op)
