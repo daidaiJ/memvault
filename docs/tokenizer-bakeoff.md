@@ -175,10 +175,11 @@ build tag: jiebapurego
 - 20k 语料 p95 增幅 ≤20%，索引体积增幅 ≤30%
 - 默认构建仍为纯 Go 单二进制
 
-**发布资产：** `bench/tokenizers/dist/` 下已生成
-`memvault-jieba-ffi-v0.1.0-{linux,windows}-amd64` 与合并包；默认 MCP server
-不加载。下一版 MCP server 打 tag 后，把两个平台包挂到同一个 GitHub Release 即可，
-不需要改默认二进制。
+**发布资产：** 已发布预发布版
+<https://github.com/daidaiJ/memvault/releases/tag/v0.1.4-tokenizer-preview.1>，
+包含 linux/windows amd64 的 `memvault` 预览二进制、分词库，以及独立的
+`memvault-jieba-ffi-v0.1.0-{linux,windows,all}-amd64` 包。默认 MCP server
+仍是纯 Go bigram，不加载这些库。
 
 ## 8. 专业中文测试集（T2Retrieval）
 

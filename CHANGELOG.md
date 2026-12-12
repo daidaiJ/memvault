@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.4-tokenizer-preview.1 — 2026-12-12
+
+预发布：可选 jieba 查询分词与可调 BM25 权重，默认 bigram 行为不变。
+
+- 新增 `jiebapurego` 构建，`MV_TOKENIZER=jieba` 启用；库缺失时回退 bigram
+- `MV_BM25_TITLE` / `MV_BM25_BODY` / `MV_BM25_TAGS` / `MV_BM25_GRAMS`
+  覆盖 FTS5 权重
+- 提供 win/linux amd64 预览包与独立 jieba FFI 包
+- 默认路径不加载动态库，旧库无需迁移
+
 ## v0.1.3 — 2026-12-12
 
 内核热路径与可观测性。20k 语料、同机 cgo、持久连接下，MCP 固定开销从每次

@@ -4,6 +4,9 @@
 **默认行为与 v0.1.3 相同**：不设置 `MV_TOKENIZER` 时仍走纯 Go bigram，
 Debian 生产环境不需要改任何配置。
 
+发布页：<https://github.com/daidaiJ/memvault/releases/tag/v0.1.4-tokenizer-preview.1>
+（预发布，含 linux/windows amd64 二进制与分词库）。
+
 ## 启用
 
 ```bash

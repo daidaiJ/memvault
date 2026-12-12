@@ -16,6 +16,8 @@
 - **多租户物理隔离**：一个 key 一个 SQLite 文件，不靠 `where tenant_id=` 保证正确性。
 - **懒初始化 + 空闲回收**：首次请求才建分片，30 分钟无访问关闭连接，内存只跟活跃用户数有关。
 - **中文可检索**：写入时生成汉字二元组索引，两字、三字、四字词都能命中，不需要分词词典或 ICU。
+- **可选分词预览**：另发 `jiebapurego` 构建，查询侧可切 jieba 词级 OR；默认不启用、不加载动态库，
+  索引仍是 bigram，旧库无需迁移。见 [docs/tokenizer-preview.md](docs/tokenizer-preview.md)。
 - **标签优先**：标签是调用方自己选的助记词，检索时标签命中的权重高于正文命中，返回里的 `via` 说明命中来源。
 - **标签可回顾**：`initialize` 附带该租户当前有效记忆的常用标签与条数，新会话开口就能看见之前的分类习惯；
   `mem_recall` 传 `scope=tags` 取完整清单，按 `tags` 过滤时返回里的 `tag_counts` 给出每个标签的当前条数。
@@ -33,6 +35,12 @@
 go build -trimpath -o memvault .          # 默认驱动，纯 Go
 ./memvault -dir ./data -add-tenant me:$(openssl rand -hex 16)
 ./memvault -dir ./data -addr 127.0.0.1:8342
+```
+
+可选的 jieba 查询分词预览构建（默认行为仍是 bigram）：
+
+```sh
+CGO_ENABLED=0 go build -tags lius,jiebapurego -trimpath -o memvault-preview .
 ```
 
 ```sh
@@ -116,10 +124,22 @@ curl -s "localhost:8342/v1/search?q=端口&limit=3" -H "Authorization: Bearer <k
 索引体积约翻倍，换来全部中文长度可查，且零依赖。标签也同时写进原始列和二元组列，
 让 agent 给的标签能补上正文分词的缺口。
 
+## 可选：jieba 查询分词（预览）
+
+预发布版 `v0.1.4-tokenizer-preview.1` 提供带 jieba 的构建；不设置 `MV_TOKENIZER`
+时仍走 bigram，Debian 默认部署不需要改配置。启用后只改查询构造：长中文串按
+jieba 词切成多个 bigram phrase 做 OR，索引和旧库都不变，不需要 `-migrate`。
+
+T2Retrieval 20k 段落验证：过滤后的 bigram Recall@10 0.782 / nDCG 0.685、
+p50 2.49 ms；jieba dual 0.806 / 0.716、p50 4.13 ms。完整矩阵、权重调优和
+RRF/AND 对照见 [docs/tokenizer-bakeoff.md](docs/tokenizer-bakeoff.md)，
+安装与配置见 [docs/tokenizer-preview.md](docs/tokenizer-preview.md)。
+
 ## 排序
 
 BM25 的列权重是 `title 3.0 / body 1.0 / tags 10.0 / grams 0.5`：`grams` 只是为了让不分词的中文可查，
 权重压到正文之下；`tags` 给到正文的十倍，因为标签是调用方主动选的助记词，比正文里顺带出现的词更能代表这条记忆。
+四个权重可用 `MV_BM25_TITLE` / `MV_BM25_BODY` / `MV_BM25_TAGS` / `MV_BM25_GRAMS` 覆盖，默认值不变。
 
 重排时标签覆盖是分档而不是加分项：查询词被标签全覆盖的结果固定排在只有正文命中的结果之前，
 档内再用 bm25、时效、重要度、复用次数排序。返回里的 `via` 是 `tag` / `tag+text` / `text` / `time`，
@@ -185,6 +205,9 @@ targets:
 | `-mmap-mb` | 64 | 内存映射读窗口，0 关闭 |
 | `-candidates` | 6 | 重排前的 FTS 候选倍数 |
 | `-markdown` | 关 | 额外写 Markdown 侧车（便于人工翻阅，写入会变慢） |
+| `MV_TOKENIZER` | 空（bigram） | 设为 `jieba` 启用查询侧分词，仅预览构建生效 |
+| `MV_JIEBA_LIB` | 二进制同目录 | jieba 动态库路径；缺失时回退 bigram |
+| `MV_BM25_TITLE` 等 | 3 / 1 / 10 / 0.5 | FTS5 列权重，非法值回退默认 |
 
 ## 维护
 
