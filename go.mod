@@ -3,6 +3,7 @@ module memvault
 go 1.26.6
 
 require (
+	github.com/ebitengine/purego v0.11.3
 	github.com/klauspost/compress v1.17.11
 	github.com/liustack/sqlite v0.6.1
 	github.com/mattn/go-sqlite3 v1.14.24

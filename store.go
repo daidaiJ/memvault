@@ -833,7 +833,7 @@ func (s *Store) Search(req SearchReq) (SearchResult, error) {
 		// planner can drive from mem_status and rescan mem_fts once per active
 		// row, turning a 6 ms page into 1.7 s on a 20k corpus.
 		ftsWhere := append([]string{"m.id=f.rowid", "mem_fts match ?"}, where...)
-		q := `select ` + selectCols + `, bm25(mem_fts, 3.0, 1.0, 10.0, 0.5) as rank
+		q := `select ` + selectCols + `, ` + ftsWeights.expr() + ` as rank
 		from mem_fts f cross join memories m
 		where ` + strings.Join(ftsWhere, " and ") + `
 		order by rank limit ?`

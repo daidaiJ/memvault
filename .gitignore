@@ -12,3 +12,4 @@ bench/tokenizers/ffi-probe/
 bench/tokenizers/*.exe
 bench/tokenizers/mvtok-*
 bench/tokenizers/datasets/data/
+/dist/

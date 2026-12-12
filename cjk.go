@@ -91,6 +91,11 @@ func ftsQuery(text string) (string, bool) {
 	for _, term := range parseQuery(text) {
 		if term.cjk {
 			hasCJK = true
+			if alts := cjkQueryAlternatives(term.text); len(alts) > 0 {
+				alts = append(alts, cjkPhrase(term.text))
+				parts = append(parts, "("+strings.Join(alts, " OR ")+")")
+				continue
+			}
 			parts = append(parts, cjkPhrase(term.text))
 			continue
 		}

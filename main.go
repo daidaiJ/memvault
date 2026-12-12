@@ -26,7 +26,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const version = "0.1.3"
+var version = "0.1.3"
 
 type Tenant struct {
 	Name   string `json:"name"`
